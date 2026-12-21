@@ -1,0 +1,12 @@
+oncall("build_infra")
+
+constraint(
+    name = "configuration",
+    default = "unspecified",
+    values = [
+        "debug",
+        "release",
+        "unspecified",
+    ],
+    visibility = ["PUBLIC"],
+)

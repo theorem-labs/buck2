@@ -1,0 +1,19 @@
+load("@fbcode//buck2/shed/rpm_download:packages.bzl", "download_rpm")
+
+oncall("build_infra")
+
+download_rpm(
+    name = "zsh",
+    rpm_name = select({
+        "DEFAULT": "zsh.x86_64",
+        "ovr_config//os:linux-arm64": "zsh.aarch64",
+    }),
+)
+
+download_rpm(
+    name = "fish",
+    rpm_name = select({
+        "DEFAULT": "fish.x86_64",
+        "ovr_config//os:linux-arm64": "fish.aarch64",
+    }),
+)

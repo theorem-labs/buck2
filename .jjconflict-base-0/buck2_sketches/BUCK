@@ -1,0 +1,26 @@
+load("@fbsource//tools/build_defs:rust_binary.bzl", "rust_binary")
+load("@fbsource//tools/build_defs:rust_library.bzl", "rust_library")
+
+oncall("build_infra")
+
+rust_library(
+    name = "buck2_sketches",
+    srcs = glob(["src/**/*.rs"]),
+    deps = [
+        "fbsource//third-party/rust:base64",
+        "fbsource//third-party/rust:blake3",
+        "fbsource//third-party/rust:ref-cast",
+        "//buck2/gazebo/strong_hash:strong_hash",
+        "//buck2/shed/setsketch:setsketch",
+    ],
+)
+
+rust_binary(
+    name = "sketch_size",
+    srcs = ["bin/sketch_size.rs"],
+    crate_root = "bin/sketch_size.rs",
+    deps = [
+        "fbsource//third-party/rust:anyhow",
+        ":buck2_sketches",
+    ],
+)

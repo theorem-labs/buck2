@@ -1,0 +1,19 @@
+# This file is @generated, regenerate by re-running test with `-- --env BUCK2_UPDATE_GOLDEN=1` appended to the test command
+
+[<TIMESTAMP>] Starting new buck2 daemon...
+Command failed: Failed to connect to buck daemon.
+    Daemon process info from <BUCKD_INFO>
+    daemon dir: <DAEMON_DIR>
+    pid: <PID>
+    endpoint: tcp:<PORT>
+    version: <VERSION>
+    pid present on system: yes
+
+    Try running `buck2 kill` and your command afterwards.
+    Alternatively, try running `rm -rf ~/.buck/buckd` and your command afterwards
+
+Caused by:
+    0: Error connecting to the daemon, daemon stderr follows:
+
+    1: establishing connection to Buck daemon or start a daemon
+    2: starting new buck2 daemon for reason: No buckd.info timed out after <DURATION>

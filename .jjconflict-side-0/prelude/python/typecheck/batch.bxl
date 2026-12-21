@@ -1,0 +1,133 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+#
+# This source code is dual-licensed under either the MIT license found in the
+# LICENSE-MIT file in the root directory of this source tree or the Apache
+# License, Version 2.0 found in the LICENSE-APACHE file in the root directory
+# of this source tree. You may select, at your option, one of the
+# above-listed licenses.
+
+load("@prelude//python/sourcedb:filter.bxl", "BUCK_PYTHON_RULE_KINDS")
+load("@prelude//utils:utils.bzl", "flatten")
+
+def _check_targets_batched(ctx: bxl.Context, checked_targets: list[Label]) -> typing.Any:
+    # Builds each target's type check report on its own rather than building the
+    # targets: building a target also runs its build validations, so a target
+    # whose type checking runs as a validation would fail exactly when its report
+    # has errors. Failures are caught per report, so one broken target does not
+    # fail the others.
+    analysis = ctx.analysis(checked_targets)
+    pairs = [(label, artifact) for label, result in analysis.items() for artifact in result.providers()[DefaultInfo].default_outputs]
+    results = ctx.lazy.join_all([ctx.lazy.build_artifact(artifact).catch() for _, artifact in pairs]).resolve()
+    # Every checked target has an entry, so one whose report failed to build
+    # shows up with no report rather than not at all.
+    output = {label.raw_target(): [] for label in analysis.keys()}
+    for (label, _), result in zip(pairs, results):
+        if result.is_ok():
+            output[label.raw_target()].append(ctx.output.ensure(result.unwrap()).rel_path())
+        else:
+            print("Failed to build the type check report of {}: {}".format(label.raw_target(), result.unwrap_err()))  # buildifier: disable=print
+    return output
+
+def _is_python_target(rule_type: str) -> bool:
+    for kind in BUCK_PYTHON_RULE_KINDS:
+        if rule_type.endswith(kind):
+            return True
+    return False
+
+def _should_type_check_unconfigured(unconfigured_target: bxl.UnconfiguredTargetNode) -> bool:
+    return _is_python_target(unconfigured_target.rule_type)
+
+def _should_type_check_configured(configured_target: bxl.ConfiguredTargetNode, analysis_result: bxl.AnalysisResult) -> bool:
+    # NOTE(grievejia): This is NOT the same as `configured_target.sources()`.
+    # See https://fb.workplace.com/groups/617497306123691/permalink/1104965664043517/
+    srcs = configured_target.get_attr("srcs")
+    return (
+        # NOTE(grievejia): This is NOT the same as checking `srcs` on the unconfigured target, as
+        # empty `srcs` on unconfigured target does not necessarily imply empty `srcs` on configured
+        # target (due to, e.g. `select()`).
+        srcs != None and len(srcs) > 0 and "typecheck" in analysis_result.providers()[DefaultInfo].sub_targets
+    )
+
+def _filter_unconfigured_targets(targets: bxl.TargetSet[bxl.UnconfiguredTargetNode]) -> list[bxl.UnconfiguredTargetNode]:
+    return [target for target in targets if _should_type_check_unconfigured(target)]
+
+def _analyze_each(ctx: bxl.Context, configured_targets: list[bxl.ConfiguredTargetNode]) -> (list[Label], list[TargetLabel]):
+    """
+    Analyzes each target on its own, so a target whose analysis fails does not
+    fail the others. Returns the `[typecheck]` subtargets of the targets to
+    type check, and the targets whose analysis failed; their errors are
+    printed.
+    """
+    results = ctx.lazy.join_all([ctx.lazy.analysis(configured_target.label.with_sub_target()).catch() for configured_target in configured_targets]).resolve()
+    checked = []
+    failed = []
+    for configured_target, result in zip(configured_targets, results):
+        if not result.is_ok():
+            failed.append(configured_target.label.raw_target())
+            print("Failed to analyze {}: {}".format(configured_target.label.raw_target(), result.unwrap_err()))  # buildifier: disable=print
+        elif _should_type_check_configured(configured_target, result.unwrap()):
+            checked.append(configured_target.label.with_sub_target("typecheck"))
+    return checked, failed
+
+def _configure_each(ctx: bxl.Context, unconfigured_targets: list[bxl.UnconfiguredTargetNode]) -> list[bxl.ConfiguredTargetNode]:
+    configured_targets = []
+    errors = []  # TODO: collect the errors and print them at the end
+    for t in unconfigured_targets:
+        result = ctx.lazy.configured_target_node(t, modifiers = ctx.modifiers).catch().resolve()
+        if result.is_ok():
+            configured_targets.append(result.unwrap())
+        else:
+            errors.append(result.unwrap_err())
+    return configured_targets
+
+def _configure(ctx: bxl.Context, targets: bxl.TargetSet[bxl.UnconfiguredTargetNode], keep_going: bool) -> list[bxl.ConfiguredTargetNode]:
+    unconfigured_targets = _filter_unconfigured_targets(targets)
+    if keep_going:
+        return _configure_each(ctx, unconfigured_targets)
+    return list(ctx.configured_targets(unconfigured_targets, modifiers = ctx.modifiers))
+
+def filter_and_get_typecheck_subtargets(ctx: bxl.Context, targets: bxl.TargetSet[bxl.UnconfiguredTargetNode]) -> list[Label]:
+    checked, _ = _analyze_each(ctx, _configure(ctx, targets, keep_going = False))
+    return checked
+
+def filter_and_get_typecheck_subtargets_keep_going(ctx: bxl.Context, targets: bxl.TargetSet[bxl.UnconfiguredTargetNode]) -> list[Label]:
+    checked, _ = _analyze_each(ctx, _configure(ctx, targets, keep_going = True))
+    return checked
+
+def check_targets(ctx: bxl.Context, targets: bxl.TargetSet[bxl.UnconfiguredTargetNode]) -> None:
+    checked_targets, failed_targets = _analyze_each(ctx, _configure(ctx, targets, ctx.cli_args.keep_going))
+    artifacts = _check_targets_batched(ctx, checked_targets)
+    # A target whose analysis failed has no report.
+    for target in failed_targets:
+        artifacts[target] = []
+
+    ctx.output.print_json(
+        {
+            "artifacts": artifacts,
+            "root": ctx.root(),
+        },
+    )
+
+def _run_entry_point(ctx: bxl.Context) -> None:
+    targets = flatten(ctx.cli_args.target)
+    check_targets(ctx, ctx.unconfigured_targets(targets))
+
+run = bxl_main(
+    doc = "Run [typecheck] on a set of targets or target patterns.",
+    impl = _run_entry_point,
+    cli_args = {
+        "enable-sharding": cli_args.bool(
+            default = False,
+            doc = "Shard type checking within each target",
+        ),
+        "keep-going": cli_args.bool(
+            default = False,
+            doc = "Keep going on unconfigured target failures",
+        ),
+        "target": cli_args.list(
+            cli_args.target_expr(
+                doc = "Target pattern to run type checking on",
+            ),
+        ),
+    },
+)

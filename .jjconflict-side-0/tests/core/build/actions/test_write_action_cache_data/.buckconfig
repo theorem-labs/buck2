@@ -1,0 +1,13 @@
+[buildfile]
+name = TARGETS.fixture
+
+[repositories]
+root = .
+prelude = .
+
+[buck2]
+materializations = deferred
+defer_write_actions = true
+
+[build]
+execution_platforms = root//:execution_platforms

@@ -1,0 +1,44 @@
+# This file is @generated, regenerate by re-running test with `-- --env BUCK2_UPDATE_GOLDEN=1` appended to the test command
+
+[
+  {
+    "key": "file_watcher",
+    "origin": "tmp-path/extra.bcfg",
+    "section": "buck2",
+    "value": "fs_hash_crawler"
+  },
+  {
+    "key": "materializer_strict_leases",
+    "origin": "tmp-path/extra.bcfg",
+    "section": "buck2",
+    "value": "true"
+  },
+  {
+    "key": "readonly_outputs",
+    "origin": "tmp-path/extra.bcfg",
+    "section": "buck2",
+    "value": "true"
+  },
+  {
+    "key": "share_daemon",
+    "origin": "tmp-path/extra.bcfg",
+    "section": "buck2",
+    "value": "false"
+  },
+  {
+    "origin": "config-file",
+    "path": "my_mode.bcfg"
+  },
+  {
+    "key": "my_key",
+    "origin": "cli",
+    "section": "my_section",
+    "value": "my_value"
+  },
+  {
+    "key": "my_key",
+    "origin": "cli",
+    "section": "my_section",
+    "value": "my_new_value"
+  }
+]

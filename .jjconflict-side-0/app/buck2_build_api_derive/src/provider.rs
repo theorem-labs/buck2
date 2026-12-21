@@ -1,0 +1,721 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ *
+ * This source code is dual-licensed under either the MIT license found in the
+ * LICENSE-MIT file in the root directory of this source tree or the Apache
+ * License, Version 2.0 found in the LICENSE-APACHE file in the root directory
+ * of this source tree. You may select, at your option, one of the
+ * above-listed licenses.
+ */
+
+use convert_case::Case;
+use convert_case::Casing;
+use quote::ToTokens;
+use quote::format_ident;
+use quote::quote;
+use syn::ext::IdentExt;
+use syn::spanned::Spanned;
+
+pub(crate) struct InternalProviderArgs {
+    creator_func: syn::Ident,
+    /// A table of members declared for the provider, replacing the generated attribute lookup;
+    /// it must then define the attributes itself.
+    methods_table: Option<syn::Ident>,
+    /// The predicate types the provider is a member of besides `Provider`, each of whose
+    /// handles is a trait object of a trait the provider implements.
+    implements: Vec<syn::Path>,
+}
+
+impl syn::parse::Parse for InternalProviderArgs {
+    fn parse(input: syn::parse::ParseStream) -> syn::parse::Result<Self> {
+        let creator_func = syn::Ident::parse(input)?;
+        let mut methods_table = None;
+        let mut implements = Vec::new();
+        while input.peek(syn::Token![,]) {
+            input.parse::<syn::Token![,]>()?;
+            if !input.peek(syn::Ident) {
+                break;
+            }
+            let key = syn::Ident::parse(input)?;
+            if key == "methods" {
+                input.parse::<syn::Token![=]>()?;
+                methods_table = Some(syn::Ident::parse(input)?);
+            } else if key == "implements" {
+                input.parse::<syn::Token![=]>()?;
+                implements.push(input.parse::<syn::Path>()?);
+            } else {
+                return Err(syn::Error::new_spanned(
+                    key,
+                    "expected `methods` or `implements`",
+                ));
+            }
+        }
+        Ok(InternalProviderArgs {
+            creator_func,
+            methods_table,
+            implements,
+        })
+    }
+}
+
+/// Provider field information.
+/// This does not include the `id` field.
+///
+/// A field is a `ValueOf<'v, T>`: a value checked to be a `T` when the provider is constructed,
+/// for any type `T`. A field that may be `None` says so in its type, as
+/// `ValueOf<'v, Either<NoneType, T>>`. The generated code reads a field through
+/// `BuiltinProviderField`, which only a `ValueOf` implements, so the field's type may be
+/// written through an alias, as `StringValue<'v>` is one.
+struct Field {
+    /// The name of the field
+    name: syn::Ident,
+    /// The docstring for the field, if present
+    docstring: syn::Expr,
+    /// The type the field is declared with.
+    ty: syn::Type,
+}
+
+impl Field {
+    /// The Starlark attribute name: the field name without a raw-identifier prefix.
+    fn attr_name(&self) -> syn::LitStr {
+        syn::LitStr::new(&self.name.unraw().to_string(), self.name.span())
+    }
+
+    /// Expression which produces `Ty` for the field.
+    fn field_type_ty(&self) -> syn::Expr {
+        let ty = &self.ty;
+        // Spanned to the field's type, as `value` is: a field that is not a `ValueOf` is
+        // reported there.
+        syn::parse_quote_spanned! { ty.span() =>
+            <#ty as buck2_build_api::interpreter::rule_defs::provider::BuiltinProviderField<'v>>::ty()
+        }
+    }
+
+    /// Expression which produces the field's `Value`, given an expression for the provider.
+    fn value(&self, this: &syn::Expr) -> syn::Expr {
+        let name = &self.name;
+        syn::parse_quote_spanned! { self.ty.span() =>
+            buck2_build_api::interpreter::rule_defs::provider::BuiltinProviderField::value(
+                &#this.#name,
+            )
+        }
+    }
+}
+
+struct ProviderCodegen {
+    span: proc_macro2::Span,
+    input: syn::ItemStruct,
+    args: InternalProviderArgs,
+}
+
+impl ProviderCodegen {
+    fn new(input: syn::ItemStruct, args: InternalProviderArgs) -> Self {
+        Self {
+            span: input.ident.span(),
+            input,
+            args,
+        }
+    }
+
+    fn name(&self) -> syn::Result<syn::Ident> {
+        if self.input.ident.to_string().ends_with("Gen") {
+            return Err(syn::Error::new_spanned(
+                &self.input.ident,
+                "should not have a `Gen` suffix",
+            ));
+        }
+        Ok(self.input.ident.clone())
+    }
+
+    fn name_str(&self) -> syn::Result<String> {
+        Ok(self.name()?.to_string())
+    }
+
+    fn callable_name(&self) -> syn::Result<syn::Ident> {
+        let name = self.name()?;
+        Ok(format_ident!("{}Callable", name))
+    }
+
+    /// `id` field is object identity, which is ignored for equality or display purposes.
+    fn is_id_field(&self, field: &syn::Field) -> bool {
+        field.ident.as_ref().unwrap() == "id" && field.ty.to_token_stream().to_string() == "u64"
+    }
+
+    /// The attribute names, as string literals.
+    fn field_names(&self) -> syn::Result<Vec<syn::LitStr>> {
+        Ok(self
+            .fields()?
+            .iter()
+            .map(|f| f.attr_name())
+            .collect::<Vec<_>>())
+    }
+
+    /// Expressions producing each field's `Value`, given an expression for the provider.
+    fn field_values(&self, this: syn::Expr) -> syn::Result<Vec<syn::Expr>> {
+        Ok(self
+            .fields()?
+            .into_iter()
+            .map(|f| f.value(&this))
+            .collect::<Vec<_>>())
+    }
+
+    /// Parse the "doc" attribute and return a tokenstream that is either None if "doc" is not
+    /// present, or the result of DocString::parse_docstring if present.
+    fn get_docstring_impl(&self, attrs: &Vec<syn::Attribute>) -> syn::Expr {
+        let mut doc_lines = vec![];
+
+        for attr in attrs {
+            if attr.path().is_ident("doc") {
+                if let syn::Meta::NameValue(syn::MetaNameValue {
+                    value:
+                        syn::Expr::Lit(syn::ExprLit {
+                            lit: syn::Lit::Str(s),
+                            ..
+                        }),
+                    ..
+                }) = &attr.meta
+                {
+                    doc_lines.push(s.value());
+                }
+            }
+        }
+
+        if doc_lines.is_empty() {
+            syn::parse_quote_spanned! { self.span=> None }
+        } else {
+            let docstring = Some(doc_lines.join("\n"));
+            syn::parse_quote_spanned! { self.span=>
+                starlark::docs::DocString::from_docstring(
+                    starlark::docs::DocStringKind::Rust,
+                    #docstring,
+                )
+            }
+        }
+    }
+
+    fn field(&self, field: &syn::Field) -> syn::Result<Field> {
+        if self.is_id_field(field) {
+            return Err(syn::Error::new_spanned(
+                field,
+                "id field should not be documented",
+            ));
+        }
+
+        let name = field.ident.as_ref().unwrap().to_owned();
+
+        let docstring = self.get_docstring_impl(&field.attrs);
+
+        Ok(Field {
+            name,
+            docstring,
+            ty: field.ty.clone(),
+        })
+    }
+
+    fn fields(&self) -> syn::Result<Vec<Field>> {
+        match &self.input.fields {
+            syn::Fields::Named(fields) => Ok(fields
+                .named
+                .iter()
+                .filter(|f| !self.is_id_field(f))
+                .map(|f| self.field(f))
+                .collect::<syn::Result<Vec<_>>>()?),
+            _ => Err(syn::Error::new_spanned(
+                &self.input,
+                "providers only support named fields",
+            )),
+        }
+    }
+
+    /// The `documentation()` of the provider's callable: the provider's type, with its fields
+    /// and with the creator as its constructor.
+    fn documentation_function(&self) -> syn::Result<syn::ImplItemFn> {
+        let provider_docstring = self.get_docstring_impl(&self.input.attrs);
+        let create_func = &self.args.creator_func;
+        if self.args.methods_table.is_some() {
+            let name = self.name()?;
+            return Ok(syn::parse_quote_spanned! {self.span=>
+                fn documentation(_this: &Self) -> starlark::docs::DocItem {
+                    let docstring = #provider_docstring;
+                    buck2_build_api::interpreter::rule_defs::provider::doc::provider_callable_documentation(
+                        Some(#create_func),
+                        buck2_build_api::interpreter::rule_defs::provider::doc::ProviderMembersSource::FromType(
+                            starlark::docs::DocType::from_starlark_value::<#name<'static>>(),
+                        ),
+                        BUILTIN_PROVIDER_TY.instance(),
+                        &docstring,
+                    )
+                }
+            });
+        }
+        let fields = self.fields()?;
+        let field_names = fields.iter().map(|f| f.attr_name()).collect::<Vec<_>>();
+        let field_docstrings = fields.iter().map(|f| &f.docstring).collect::<Vec<_>>();
+        let field_types = fields.iter().map(|f| f.field_type_ty()).collect::<Vec<_>>();
+        Ok(syn::parse_quote_spanned! {self.span=>
+            fn documentation(_this: &Self) -> starlark::docs::DocItem {
+                let docstring = #provider_docstring;
+                let field_names: [&str; _] = [
+                    #(#field_names),*
+                ];
+                let field_docs: [std::option::Option<starlark::docs::DocString>; _] = [
+                    #(#field_docstrings),*
+                ];
+                let field_types: [starlark::typing::Ty; _] = [
+                    #(#field_types),*
+                ];
+                buck2_build_api::interpreter::rule_defs::provider::doc::provider_callable_documentation(
+                    Some(#create_func),
+                    buck2_build_api::interpreter::rule_defs::provider::doc::ProviderMembersSource::FromFields {
+                        fields: &field_names,
+                        field_docs: &field_docs,
+                        field_types: &field_types,
+                    },
+                    BUILTIN_PROVIDER_TY.instance(),
+                    &docstring,
+                )
+            }
+        })
+    }
+
+    fn builtin_provider_ty(&self) -> syn::Result<syn::Item> {
+        let name = self.name()?;
+        let callable_name = self.callable_name()?;
+        let fields: syn::Expr = match &self.args.methods_table {
+            // The methods table describes the attributes to the typechecker.
+            Some(_) => syn::parse_quote_spanned! { self.span=>
+                buck2_build_api::interpreter::rule_defs::provider::builtin::ty::no_fields
+            },
+            None => syn::parse_quote_spanned! { self.span=>
+                <#name<'static>>::__builtin_provider_fields
+            },
+        };
+        Ok(syn::parse_quote_spanned! { self.span =>
+            static BUILTIN_PROVIDER_TY: buck2_build_api::interpreter::rule_defs::provider::builtin::ty::BuiltinProviderTy<
+                    #name<'static>,
+                    #callable_name,
+            > =
+                buck2_build_api::interpreter::rule_defs::provider::builtin::ty::BuiltinProviderTy::new(
+                    #fields,
+                );
+        })
+    }
+
+    fn value_ty_function(&self) -> syn::Result<syn::Item> {
+        let creator_func = &self.args.creator_func;
+        Ok(syn::parse_quote_spanned! {
+            self.span=>
+            fn value_ty(_this: &Self) -> starlark::typing::Ty {
+                BUILTIN_PROVIDER_TY.callable(#creator_func)
+            }
+        })
+    }
+
+    fn impl_display(&self) -> syn::Result<syn::Item> {
+        let name = self.name()?;
+        let name_str = self.name_str()?;
+        let field_names = self.field_names()?;
+        let field_values = self.field_values(syn::parse_quote_spanned! { self.span=> self })?;
+        Ok(syn::parse_quote_spanned! { self.span=>
+            impl<'v> std::fmt::Display for #name<'v> {
+                fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    buck2_build_api::__derive_refs::display_container::fmt_keyed_container(
+                        f,
+                        &format!("{}(", #name_str),
+                        ")",
+                        "=",
+                        [
+                            #((#field_names, &#field_values)),*
+                        ]
+                    )
+                }
+            }
+        })
+    }
+
+    /// Attributes are resolved directly from the fields. A methods table would say the same
+    /// thing in a few hundred more lines of generated code per provider.
+    fn impl_starlark_value(&self) -> syn::Result<Vec<syn::Item>> {
+        let vis = &self.input.vis;
+        let name = self.name()?;
+        let name_str = self.name_str()?;
+        let callable_name = self.callable_name()?;
+        let field_names = self.field_names()?;
+        let self_values = self.field_values(syn::parse_quote_spanned! { self.span=> this })?;
+        let other_values = self.field_values(syn::parse_quote_spanned! { self.span=> other })?;
+        let equals_body = match (self_values.split_last(), other_values.split_last()) {
+            (Some((self_last, self_init)), Some((other_last, other_init))) => {
+                quote::quote_spanned! { self.span=>
+                    #(
+                        if !#self_init.equals(#other_init)? {
+                            return Ok(false);
+                        }
+                    )*
+                    #self_last.equals(#other_last)
+                }
+            }
+            _ => quote::quote_spanned! { self.span=> Ok(true) },
+        };
+        let (starlark_value_attr, attrs): (syn::Attribute, Vec<syn::ImplItemFn>) = match &self
+            .args
+            .methods_table
+        {
+            Some(methods_table) => (
+                syn::parse_quote_spanned! { self.span=>
+                    #[starlark::values::starlark_value(type = #name_str, methods = #methods_table)]
+                },
+                Vec::new(),
+            ),
+            None => (
+                syn::parse_quote_spanned! { self.span=>
+                    #[starlark::values::starlark_value(type = #name_str)]
+                },
+                vec![
+                    syn::parse_quote_spanned! { self.span=>
+                        fn get_attr(
+                            this: &Self,
+                            attribute: &str,
+                            _heap: starlark::values::Heap<'v>,
+                        ) -> Option<starlark::values::Value<'v>> {
+                            match attribute {
+                                #(#field_names => Some(#self_values),)*
+                                _ => None,
+                            }
+                        }
+                    },
+                    syn::parse_quote_spanned! { self.span=>
+                        fn dir_attr(_this: &Self) -> Vec<String> {
+                            vec![#(#field_names.to_owned()),*]
+                        }
+                    },
+                ],
+            ),
+        };
+        // The provider has one representation, so its handle to a predicate type is the
+        // provider itself as the trait object. Every provider is a `Provider`.
+        let provider: syn::Path = syn::parse_quote_spanned! { self.span=>
+            buck2_build_api::interpreter::rule_defs::provider::StarlarkProvider
+        };
+        let memberships = std::iter::once(&provider)
+            .chain(&self.args.implements)
+            .enumerate()
+            .map(|(i, predicate)| {
+                let member = format_ident!("member_{}", i);
+                quote::quote_spanned! { self.span=>
+                    #[starlark(implements = #predicate)]
+                    fn #member(
+                        this: &Self,
+                    ) -> <#predicate as starlark::values::StarlarkTypeExpr<'v>>::Get {
+                        this
+                    }
+                }
+            });
+        Ok(vec![syn::parse_quote_spanned! { self.span=>
+            starlark::starlark_complex_value!(#vis #name);
+        }]
+        .into_iter()
+        .chain([syn::parse_quote_spanned! { self.span=>
+            #starlark_value_attr
+            impl<'v> starlark::values::StarlarkValue<'v> for #name<'v> {
+                #(#attrs)*
+                #(#memberships)*
+                fn equals(this: &Self, other: &Self) -> starlark::Result<bool> {
+                    #equals_body
+                }
+                fn write_hash(
+                    this: &Self,
+                    hasher: &mut starlark::collections::StarlarkHasher,
+                ) -> starlark::Result<()> {
+                    buck2_build_api::interpreter::rule_defs::provider::write_provider_hash(
+                        #callable_name::provider_id(),
+                        [#((#field_names, #self_values)),*],
+                        hasher,
+                    )
+                }
+                fn starlark_type_repr() -> starlark::typing::Ty {
+                    BUILTIN_PROVIDER_TY.instance()
+                }
+            }
+        }])
+        .collect())
+    }
+
+    fn impl_serializable_value(&self) -> syn::Result<syn::Item> {
+        let name = self.name()?;
+        let field_names = self.field_names()?;
+        let field_values = self.field_values(syn::parse_quote_spanned! { self.span=> self })?;
+        let field_len = field_names.len();
+        Ok(syn::parse_quote_spanned! { self.span=>
+            impl<'v> buck2_build_api::__derive_refs::serde::Serialize for #name<'v> {
+                fn serialize<S>(&self, s: S) -> Result<S::Ok, S::Error> where S : buck2_build_api::__derive_refs::serde::Serializer {
+                    use buck2_build_api::__derive_refs::serde::ser::SerializeMap;
+
+                    let mut s = s.serialize_map(Some(#field_len))?;
+                    #(
+                        s.serialize_entry(
+                            #field_names,
+                            &#field_values
+                        )?;
+                    )*
+                    s.end()
+                }
+            }
+        })
+    }
+
+    fn impl_provider_like(&self) -> syn::Result<syn::Item> {
+        let name = self.name()?;
+        let field_names = self.field_names()?;
+        let field_values = self.field_values(syn::parse_quote_spanned! { self.span=> self })?;
+        let callable_name = self.callable_name()?;
+        Ok(syn::parse_quote_spanned! { self.span=>
+            impl<'v> buck2_build_api::interpreter::rule_defs::provider::ProviderLike<'v> for #name<'v> {
+                fn id(&self) -> &std::sync::Arc<buck2_core::provider::id::ProviderId> {
+                    #callable_name::provider_id()
+                }
+
+                fn items(&self) -> Vec<(&str, starlark::values::Value<'v>)> {
+                    vec![
+                        #((#field_names, #field_values)),*
+                    ]
+                }
+            }
+        })
+    }
+
+    fn impl_frozen_builtin_provider(&self) -> syn::Result<syn::Item> {
+        let name = self.name()?;
+        let callable_name = self.callable_name()?;
+        Ok(syn::parse_quote_spanned! { self.span=>
+            impl buck2_build_api::interpreter::rule_defs::provider::FrozenBuiltinProviderLike for #name<'static> {
+                fn builtin_provider_id() -> &'static std::sync::Arc<buck2_core::provider::id::ProviderId> {
+                    #callable_name::provider_id()
+                }
+            }
+        })
+    }
+
+    fn callable_struct(&self) -> syn::Result<syn::Item> {
+        let vis = &self.input.vis;
+        let callable_name = self.callable_name()?;
+        // `StarlarkPagablePanic` is safe here: a `*Callable` value is only created from
+        // from the starlark `Globals` registry (registered via `register_provider`).
+        // The pagable of values on Globals is hanlded by Globals pagable support.
+        Ok(syn::parse_quote_spanned! { self.span=>
+            #[derive(Debug, Clone, dupe::Dupe, starlark::any::ProvidesStaticType, starlark::values::NoSerialize, allocative::Allocative, starlark::values::StarlarkPagable)]
+            #vis struct #callable_name {
+
+            }
+        })
+    }
+
+    fn callable_impl_starlark_value(&self) -> syn::Result<Vec<syn::Item>> {
+        let callable_name = self.callable_name()?;
+        let documentation_function = self.documentation_function()?;
+        let value_ty_function = self.value_ty_function()?;
+        let create_func = &self.args.creator_func;
+        let callable_globals_static_name = format_ident!(
+            "{}_GLOBALS_STATIC",
+            callable_name
+                .to_string()
+                .to_case(Case::Snake)
+                .to_uppercase()
+        );
+
+        Ok(vec![
+            syn::parse_quote_spanned! {self.span=>
+                starlark::starlark_simple_value!(#callable_name);
+            },
+            syn::parse_quote_spanned! {self.span=>
+                starlark::globals_static!(#callable_globals_static_name = #create_func);
+            },
+            syn::parse_quote_spanned! {self.span=>
+                #[starlark::values::starlark_value(type = "type")]
+                impl<'v> starlark::values::StarlarkValue<'v> for #callable_name
+                {
+                    fn invoke(
+                        _this: &Self,
+                        args: &starlark::eval::Arguments<'v, '_>,
+                        eval: &mut starlark::eval::Evaluator<'v, '_, '_>,
+                    ) -> starlark::Result<starlark::values::Value<'v>> {
+                        #callable_globals_static_name.function().invoke(args, eval)
+                    }
+
+                    fn eval_type(_this: &Self) -> Option<starlark::typing::Ty> {
+                        Some(BUILTIN_PROVIDER_TY.instance())
+                    }
+
+                    #[starlark(implements = buck2_interpreter::types::provider::callable::StarlarkProviderCallable)]
+                    fn provider_callable(
+                        this: &Self,
+                    ) -> &'v dyn buck2_interpreter::types::provider::callable::ProviderCallableLike {
+                        this
+                    }
+
+                    #documentation_function
+                    #value_ty_function
+                }
+            },
+        ])
+    }
+
+    fn callable_impl_provider_callable_like(&self) -> syn::Result<syn::Item> {
+        let callable_name = self.callable_name()?;
+        Ok(syn::parse_quote_spanned! { self.span=>
+            impl buck2_interpreter::types::provider::callable::ProviderCallableLike for #callable_name {
+                fn id(&self) -> buck2_error::Result<&std::sync::Arc<buck2_core::provider::id::ProviderId>> {
+                    Ok(Self::provider_id())
+                }
+            }
+        })
+    }
+
+    fn callable_impl(&self) -> syn::Result<syn::Item> {
+        let callable_name = self.callable_name()?;
+        let vis = &self.input.vis;
+        let name_str = self.name_str()?;
+
+        Ok(syn::parse_quote_spanned! { self.span=>
+            impl #callable_name {
+                #vis fn provider_id()
+                -> &'static std::sync::Arc<buck2_core::provider::id::ProviderId> {
+                    static PROVIDER_ID: std::sync::OnceLock<
+                        std::sync::Arc<buck2_core::provider::id::ProviderId>,
+                    > = std::sync::OnceLock::new();
+                    PROVIDER_ID.get_or_init(|| {
+                        std::sync::Arc::new(buck2_core::provider::id::ProviderId {
+                            path: None,
+                            name: #name_str.to_owned(),
+                        })
+                    })
+                }
+
+                #vis fn new() -> Self {
+                    Self {
+                    }
+                }
+            }
+        })
+    }
+
+    fn callable_impl_display(&self) -> syn::Result<syn::Item> {
+        let callable_name = self.callable_name()?;
+        let name_str = self.name_str()?;
+        Ok(syn::parse_quote_spanned! { self.span=>
+            impl std::fmt::Display for #callable_name {
+                fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    write!(f, "{}", #name_str)
+                }
+            }
+        })
+    }
+
+    fn callable(&self) -> syn::Result<Vec<syn::Item>> {
+        Ok([
+            vec![self.callable_struct()?],
+            vec![self.callable_impl()?],
+            vec![self.callable_impl_display()?],
+            self.callable_impl_starlark_value()?,
+            vec![self.callable_impl_provider_callable_like()?],
+        ]
+        .into_iter()
+        .flatten()
+        .collect())
+    }
+
+    fn register(&self) -> syn::Result<Vec<syn::Item>> {
+        let name = self.name()?;
+        let name_str = self.name_str()?;
+        let callable_name = self.callable_name()?;
+        let fields = self.fields()?;
+        let field_names = fields.iter().map(|f| f.attr_name()).collect::<Vec<_>>();
+        let field_types = fields.iter().map(|f| f.field_type_ty()).collect::<Vec<_>>();
+        Ok(vec![
+            syn::parse_quote_spanned! { self.span=>
+                impl<'v> #name<'v> {
+                    #[doc(hidden)]
+                    pub fn __builtin_provider_fields() -> buck2_build_api::__derive_refs::buck2_hash::BuckFixedSortedMap<String, starlark::typing::Ty> {
+                        std::iter::FromIterator::from_iter([
+                            #((#field_names.to_owned(), #field_types)),*
+                        ])
+                    }
+                }
+            },
+            syn::parse_quote_spanned! { self.span=>
+                fn register_provider(builder: &mut starlark::environment::GlobalsBuilder) {
+                    builder.set(#name_str, #callable_name::new());
+                }
+            },
+        ])
+    }
+
+    fn inventory(&self) -> syn::Result<syn::Item> {
+        Ok(syn::parse_quote_spanned! { self.span=>
+            buck2_build_api::__derive_refs::inventory::submit! {
+                buck2_build_api::interpreter::rule_defs::provider::registration::ProviderRegistration {
+                    register_globals: |globals| {
+                        register_provider(globals)
+                    }
+                }
+            }
+        })
+    }
+}
+
+pub(crate) fn define_provider(
+    args: InternalProviderArgs,
+    input: syn::ItemStruct,
+) -> syn::Result<proc_macro::TokenStream> {
+    let codegen = ProviderCodegen::new(input, args);
+
+    if let Some(where_clause) = codegen.input.generics.where_clause {
+        return Err(syn::Error::new_spanned(
+            where_clause,
+            "should have no where clauses",
+        ));
+    }
+    if let Some(const_param) = codegen.input.generics.const_params().next() {
+        return Err(syn::Error::new_spanned(
+            const_param,
+            "should have no const params",
+        ));
+    }
+    if let Some(type_param) = codegen.input.generics.type_params().next() {
+        return Err(syn::Error::new_spanned(
+            type_param,
+            "should have no type params",
+        ));
+    }
+    if codegen.input.generics.lifetimes().count() != 1 {
+        return Err(syn::Error::new_spanned(
+            codegen.input,
+            "should have exactly one lifetime param",
+        ));
+    }
+
+    let input = &codegen.input;
+    let input: syn::Item = syn::parse_quote_spanned! { codegen.span=>
+        #input
+    };
+    let generated: Vec<syn::Item> = [
+        vec![codegen.builtin_provider_ty()?],
+        vec![input],
+        vec![codegen.impl_display()?],
+        codegen.impl_starlark_value()?,
+        vec![codegen.impl_serializable_value()?],
+        vec![codegen.impl_provider_like()?],
+        vec![codegen.impl_frozen_builtin_provider()?],
+        codegen.callable()?,
+        codegen.register()?,
+        vec![codegen.inventory()?],
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+
+    let generated = quote! {
+        #(#generated)*
+    };
+
+    Ok(generated.into())
+}

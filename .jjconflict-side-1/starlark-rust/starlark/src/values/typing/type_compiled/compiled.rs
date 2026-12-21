@@ -1,0 +1,453 @@
+/*
+ * Copyright 2019 The Starlark in Rust Authors.
+ * Copyright (c) Facebook, Inc. and its affiliates.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+use std::convert::Infallible;
+use std::fmt;
+use std::fmt::Display;
+use std::fmt::Formatter;
+use std::hash::Hash;
+use std::hash::Hasher;
+
+use allocative::Allocative;
+use dupe::Dupe;
+use starlark_derive::StarlarkPagable;
+use starlark_derive::starlark_value;
+use starlark_map::StarlarkHasher;
+use starlark_syntax::slice_vec_ext::SliceExt;
+use starlark_syntax::slice_vec_ext::VecExt;
+use thiserror::Error;
+
+use crate as starlark;
+use crate::any::ProvidesStaticType;
+use crate::static_starlark_value;
+use crate::typing::Ty;
+use crate::values::AllocValue;
+use crate::values::Freeze;
+use crate::values::FrozenHeap;
+use crate::values::Heap;
+use crate::values::NoSerialize;
+use crate::values::StarlarkType;
+use crate::values::StarlarkValue;
+use crate::values::StringValue;
+use crate::values::Trace;
+use crate::values::UnpackValue;
+use crate::values::Value;
+use crate::values::ValueOf;
+use crate::values::ValueOfAndGet;
+use crate::values::ValueTyped;
+use crate::values::dict::DictRef;
+use crate::values::list::StarlarkList;
+use crate::values::none::NoneType;
+use crate::values::type_expr::StarlarkTypeExpr;
+use crate::values::types::tuple::value::Tuple;
+use crate::values::typing::type_compiled::matcher::Matcher;
+
+// The compiled types of the types written most. They are immortal, so one is the same value at
+// every brand, and a use of the type allocates nothing.
+static_starlark_value!(CompiledType {
+    TYPE_COMPILED_ANY = CompiledType::new(Matcher::Any, Ty::any());
+    TYPE_COMPILED_NONE = CompiledType::new(Matcher::None, Ty::none());
+    TYPE_COMPILED_BOOL = CompiledType::new(Matcher::Bool, Ty::bool());
+    TYPE_COMPILED_INT = CompiledType::new(Matcher::Int, Ty::int());
+    TYPE_COMPILED_STRING = CompiledType::new(Matcher::Str, Ty::string());
+});
+
+#[derive(Debug, Error)]
+enum TypingError {
+    /// The value does not have the specified type
+    #[error("Value `{0}` of type `{1}` does not match the type annotation `{2}` for {3}")]
+    TypeAnnotationMismatch(String, String, String, String),
+    /// The given type annotation does not represent a type
+    #[error("Type `{0}` is not a valid type annotation")]
+    InvalidTypeAnnotation(String),
+    #[error("`{{A: B}}` cannot be used as type, perhaps you meant `dict[A, B]`")]
+    Dict,
+    #[error("`[X]` cannot be used as type, perhaps you meant `list[X]`")]
+    List,
+    #[error("Value of type `{1}` does not match type `{2}`: {0}")]
+    ValueDoesNotMatchType(String, &'static str, String),
+    #[error("String literals are not allowed in type expressions: `{0}`")]
+    StringLiteralNotAllowed(String),
+}
+
+/// A compiled type: a type, and its test at run time.
+#[derive(
+    Clone,
+    Debug,
+    Allocative,
+    Freeze,
+    ProvidesStaticType,
+    NoSerialize,
+    StarlarkPagable
+)]
+pub struct CompiledType {
+    #[starlark_pagable(pagable)]
+    #[freeze(identity)]
+    matcher: Matcher,
+    #[starlark_pagable(pagable)]
+    #[freeze(identity)]
+    ty: Ty,
+}
+
+impl CompiledType {
+    const fn new(matcher: Matcher, ty: Ty) -> CompiledType {
+        CompiledType { matcher, ty }
+    }
+
+    /// The type, compiled.
+    pub(crate) fn of(ty: &Ty) -> CompiledType {
+        CompiledType::new(Matcher::of(ty), ty.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn matcher(&self) -> &Matcher {
+        &self.matcher
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ty(&self) -> &Ty {
+        &self.ty
+    }
+}
+
+#[starlark_value]
+impl<'v> StarlarkValue<'v> for CompiledType {
+    type Type = TypeCompiled<'v>;
+
+    #[inline]
+    fn get_typed(this: ValueTyped<'v, Self>) -> TypeCompiled<'v> {
+        TypeCompiled::from_representation(this)
+    }
+}
+
+impl Display for CompiledType {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        Display::fmt(&self.ty, f)
+    }
+}
+
+impl<'v> From<TypeCompiled<'v>> for ValueOfAndGet<'v, TypeCompiled<'v>> {
+    #[inline]
+    fn from(x: TypeCompiled<'v>) -> Self {
+        // A `TypeCompiled` is made by this type's test, or from a typed representation, which
+        // is a value that the test passes.
+        ValueOfAndGet::new_unchecked(x.0.to_value(), x)
+    }
+}
+
+impl<'v> UnpackValue<'v> for TypeCompiled<'v> {
+    type Type = Self;
+    type Error = Infallible;
+
+    #[inline]
+    fn unpack(read: ValueOfAndGet<'v, Self>) -> Result<Self, Infallible> {
+        Ok(read.get())
+    }
+}
+
+// The behaviour of a compiled type.
+#[starlark_value(type = "type")]
+impl<'v> StarlarkType<'v> for TypeCompiled<'v> {
+    type Get = Self;
+
+    fn starlark_type_repr() -> Ty {
+        Ty::starlark_value::<CompiledType>()
+    }
+
+    fn get(value: Value<'v>) -> Option<Self> {
+        ValueTyped::new(value).map(TypeCompiled)
+    }
+
+    /// True iff the value matches this type.
+    #[starlark(method)]
+    fn matches(this: Self, value: Value<'v>) -> anyhow::Result<bool> {
+        Ok(this.matches(value))
+    }
+
+    /// Error if the value does not match this type.
+    #[starlark(method)]
+    fn check_matches(this: Self, value: Value<'v>) -> anyhow::Result<NoneType> {
+        if !this.matches(value) {
+            return Err(TypingError::ValueDoesNotMatchType(
+                value.to_repr(),
+                value.get_type(),
+                this.to_string(),
+            )
+            .into());
+        }
+        Ok(NoneType)
+    }
+
+    fn write_hash(this: Self, hasher: &mut StarlarkHasher) {
+        Hash::hash(this.as_ty(), hasher);
+    }
+
+    fn equals(this: Self, other: Value<'v>) -> crate::Result<bool> {
+        let Some(other) = other.downcast_ref::<CompiledType>() else {
+            return Ok(false);
+        };
+        Ok(this.as_ty() == &other.ty)
+    }
+
+    fn eval_type(this: Self) -> Option<Ty> {
+        // `TypeCompiled::new` handles this type explicitly,
+        // but implement this function to make proc-macro generate `bit_or`.
+        // Also safer to be explicit here.
+        Some(this.as_ty().clone())
+    }
+}
+
+/// Wrapper for a [`Value`] that acts like a runtime type matcher.
+#[derive(
+    Debug,
+    Allocative,
+    Freeze,
+    Trace,
+    Clone,
+    Copy,
+    Dupe,
+    ProvidesStaticType,
+    StarlarkPagable
+)]
+pub struct TypeCompiled<'v>(ValueTyped<'v, CompiledType>);
+
+impl<'v> Display for TypeCompiled<'v> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        Display::fmt(self.as_ty(), f)
+    }
+}
+
+impl<'v> AllocValue<'v> for TypeCompiled<'v> {
+    type Type = Self;
+
+    fn alloc_value(self, _heap: Heap<'v>) -> ValueOf<'v, Self::Type> {
+        ValueOfAndGet::from(self).handle()
+    }
+}
+
+impl<'v> TypeCompiled<'v> {
+    /// A typed value of the representation, which is a compiled type by construction.
+    #[inline]
+    pub(crate) fn from_representation(value: ValueTyped<'v, CompiledType>) -> Self {
+        TypeCompiled(value)
+    }
+
+    #[inline]
+    fn compiled(self) -> &'v CompiledType {
+        self.0.as_ref()
+    }
+
+    /// Check if given value matches this type.
+    #[inline]
+    pub fn matches(&self, value: Value<'v>) -> bool {
+        self.compiled().matcher.matches(value)
+    }
+
+    /// Get the typechecker type for this runtime type.
+    pub fn as_ty(&self) -> &'v Ty {
+        &self.compiled().ty
+    }
+
+    /// True if `TypeCompiled` matches any type at runtime.
+    /// However, compile-time/lint typechecker may still check the type.
+    pub(crate) fn is_runtime_wildcard(self) -> bool {
+        self.compiled().matcher.is_wildcard()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn check_type_error(self, value: Value<'v>, arg_name: Option<&str>) -> crate::Result<()> {
+        Err(crate::Error::new_runtime_type(
+            crate::RuntimeTypeErrorKind::Annotation,
+            TypingError::TypeAnnotationMismatch(
+                value.to_str(),
+                value.get_type().to_owned(),
+                self.to_string(),
+                match arg_name {
+                    None => "return type".to_owned(),
+                    Some(x) => format!("argument `{x}`"),
+                },
+            ),
+        ))
+    }
+
+    pub(crate) fn check_type(self, value: Value<'v>, arg_name: Option<&str>) -> crate::Result<()> {
+        if self.matches(value) {
+            Ok(())
+        } else {
+            self.check_type_error(value, arg_name)
+        }
+    }
+
+    pub(crate) fn to_inner(self) -> Value<'v> {
+        self.0.to_value()
+    }
+
+    pub(crate) fn write_hash(self, hasher: &mut StarlarkHasher) -> crate::Result<()> {
+        self.0.to_value().write_hash(hasher)
+    }
+
+    // Dead code, but may become useful in the future.
+    pub(crate) fn _equals(self, other: Self) -> crate::Result<bool> {
+        self.0.to_value().equals(other.0.to_value())
+    }
+
+    /// Copy the type into a frozen heap.
+    ///
+    /// For the compiler, which builds types at the value heap and keeps them in the IR. The type
+    /// is copied even when it is already frozen, since nothing says which heap it was frozen in;
+    /// the statics (`typing.Any`, `None`, `bool`, `int`, `str`) are immortal and are returned as
+    /// they are.
+    pub fn to_frozen<'f>(self, heap: FrozenHeap<'f>) -> TypeCompiled<'f> {
+        if let Some(s) = self.as_static() {
+            return s;
+        }
+        TypeCompiled::from_representation(heap.alloc_simple_typed(self.compiled().clone()))
+    }
+
+    /// This type at any brand, if it is one of the statics: those are immortal, so they are the
+    /// same value at every brand. The compiler reaches `to_frozen` with a `None`, `bool`, `int`
+    /// or `str` annotation far more often than with `typing.Any`, and copying a static into the
+    /// frozen heap per annotation adds up.
+    fn as_static<'f>(self) -> Option<TypeCompiled<'f>> {
+        macro_rules! try_static {
+            ($s:expr) => {
+                if self.0.to_value().ptr_eq($s.at().to_value()) {
+                    return Some(TypeCompiled::from_representation($s.at()));
+                }
+            };
+        }
+        try_static!(TYPE_COMPILED_ANY);
+        try_static!(TYPE_COMPILED_NONE);
+        try_static!(TYPE_COMPILED_BOOL);
+        try_static!(TYPE_COMPILED_INT);
+        try_static!(TYPE_COMPILED_STRING);
+        None
+    }
+}
+
+impl<'v> Hash for TypeCompiled<'v> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        match self.0.to_value().get_hash() {
+            Ok(h) => h.hash(state),
+            Err(_) => {
+                // Unreachable, but we should not panic in `Hash`.
+            }
+        }
+    }
+}
+
+impl<'v> PartialEq for TypeCompiled<'v> {
+    #[allow(clippy::manual_unwrap_or)]
+    fn eq(&self, other: &Self) -> bool {
+        self.0
+            .to_value()
+            .equals(other.0.to_value())
+            .unwrap_or_default()
+    }
+}
+
+impl<'v> Eq for TypeCompiled<'v> {}
+
+// These functions are small, but are deliberately out-of-line so we get better
+// information in profiling about the origin of these closures
+impl<'v> TypeCompiled<'v> {
+    pub(crate) fn type_any_of(ts: Vec<TypeCompiled<'v>>, heap: Heap<'v>) -> TypeCompiled<'v> {
+        let ty = Ty::unions(ts.into_map(|t| t.as_ty().clone()));
+        TypeCompiled::from_ty(&ty, heap)
+    }
+
+    pub(crate) fn from_ty(ty: &Ty, heap: Heap<'v>) -> Self {
+        let compiled = CompiledType::of(ty);
+        // One of the statics, if the type is the one the static is of. A type that is tested
+        // as `int` is but is not `int`, such as `int | typing.Never`, is a value of its own.
+        let statik = match compiled.matcher {
+            Matcher::Any => &TYPE_COMPILED_ANY,
+            Matcher::None => &TYPE_COMPILED_NONE,
+            Matcher::Bool => &TYPE_COMPILED_BOOL,
+            Matcher::Int => &TYPE_COMPILED_INT,
+            Matcher::Str => &TYPE_COMPILED_STRING,
+            _ => return TypeCompiled::from_representation(heap.alloc_simple_typed(compiled)),
+        };
+        let statik = statik.at();
+        if statik.as_ref().ty == *ty {
+            TypeCompiled::from_representation(statik)
+        } else {
+            TypeCompiled::from_representation(heap.alloc_simple_typed(compiled))
+        }
+    }
+
+    /// Evaluate type annotation at runtime.
+    pub fn new(ty: Value<'v>, heap: Heap<'v>) -> anyhow::Result<Self> {
+        if let Some(ty) = <Self as StarlarkTypeExpr>::get(ty) {
+            // This branch is optimization: `TypeCompiledAsStarlarkValue` implements `eval_type`,
+            // but this branch avoids copying the type.
+            Ok(ty)
+        } else {
+            Ok(TypeCompiled::from_ty(&Self::ty_denoted_by(ty)?, heap))
+        }
+    }
+
+    /// [`Ty::denoted_by`].
+    pub(crate) fn ty_denoted_by(ty: Value<'_>) -> anyhow::Result<Ty> {
+        if let Some(s) = StringValue::new(ty) {
+            Err(TypingError::StringLiteralNotAllowed(s.to_string()).into())
+        } else if ty.is_none() {
+            Ok(Ty::none())
+        } else if let Some(t) = Tuple::from_value(ty) {
+            let elems = t.content().try_map(|t| Self::ty_denoted_by(*t))?;
+            Ok(Ty::tuple(elems))
+        } else if let Some(t) = StarlarkList::from_value(ty) {
+            match t.content() {
+                [] | [_] => Err(TypingError::List.into()),
+                // A union type, can match any
+                ts @ [_, _, ..] => Ok(Ty::unions(ts.try_map(|t| Self::ty_denoted_by(*t))?)),
+            }
+        } else if let Some(t) = ty.downcast_ref::<CompiledType>() {
+            Ok(t.ty.clone())
+        } else {
+            match ty.get_ref().eval_type() {
+                Some(ty) => Ok(ty),
+                _ => Err(invalid_type_annotation(ty).into()),
+            }
+        }
+    }
+
+    /// Evaluate a type annotation which is a constant of the frozen heap the compiler allocates
+    /// on, into that heap.
+    pub(crate) fn new_frozen(ty: Value<'v>, frozen_heap: FrozenHeap<'v>) -> anyhow::Result<Self> {
+        let ty = Self::ty_denoted_by(ty)?;
+        // TODO(nga): trip to a heap is not free.
+        Heap::temp(|heap| Ok(TypeCompiled::from_ty(&ty, heap).to_frozen(frozen_heap)))
+    }
+}
+
+impl<'v> TypeCompiled<'v> {
+    /// `typing.Any`.
+    pub fn any() -> TypeCompiled<'v> {
+        TypeCompiled::from_representation(TYPE_COMPILED_ANY.at())
+    }
+}
+
+/// What to say of a value that is not a type.
+fn invalid_type_annotation(ty: Value<'_>) -> TypingError {
+    if DictRef::from_value(ty).is_some() {
+        TypingError::Dict
+    } else {
+        TypingError::InvalidTypeAnnotation(ty.to_str())
+    }
+}

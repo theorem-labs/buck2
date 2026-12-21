@@ -1,0 +1,34 @@
+load("@fbcode//buck2/tests:buck_e2e.bzl", "buck2_core_tests")
+
+oncall("build_infra")
+
+buck2_core_tests(
+    target_extra_attrs = {
+        "test_artifact_path_sketch": {
+            # TODO(scottcao): Extend these to mac/windows
+            "compatible_with": ["ovr_config//os:linux"],
+        },
+        "test_critical_path": {
+            "deps": ["fbsource//third-party/rust:csv"],
+            "use_compiled_buck2_client_and_tpx": True,
+        },
+        "test_error_categorization": {
+            "deps": ["fbsource//third-party/rust:libc"],
+        },
+        "test_memory_sketches": {
+            "env": {
+                "SKETCH_SIZE_BIN": "$(location fbcode//buck2/buck2_sketches:sketch_size)",
+            },
+        },
+        "test_paranoid": {
+            "data": "//buck2/tests/targets:isolated_targets",
+            # The targets are fbsource's.
+            "meta_only": True,
+        },
+        "test_uncategorized": {
+            "env": {
+                # @oss-disable[end= ]: "RECLI": "$(location fbsource//xplat/remote_execution/dotslash:recli)",
+            },
+        },
+    },
+)

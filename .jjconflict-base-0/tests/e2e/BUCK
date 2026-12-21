@@ -1,0 +1,49 @@
+load("@fbcode//buck2/tests:buck_e2e.bzl", "buck2_e2e_test")
+
+oncall("build_infra")
+
+buck2_e2e_test(
+    name = "test_git_fetch",
+    srcs = ["test_git_fetch.rs"],
+    data_dir = "test_git_fetch_data",
+)
+
+buck2_e2e_test(
+    name = "test_new_project",
+    srcs = ["test_new_project.rs"],
+    data_dir = "test_new_project_data",
+)
+
+buck2_e2e_test(name = "test_new_project_build", srcs = ["test_new_project_build.rs"], env = {"TEST_REPO_DATA": "$(location :test_new_project_data)/test_new_project_data"}, require_nano_prelude = True) # @oss-enable
+
+buck2_e2e_test(
+    name = "test_prelude_python_launcher",
+    srcs = ["test_prelude_python_launcher.rs"],
+    data_dir = "test_prelude_python_launcher_data",
+)
+
+buck2_e2e_test(
+    name = "test_prelude_python_typecheck",
+    srcs = ["test_prelude_python_typecheck.rs"],
+    data_dir = "test_prelude_python_typecheck_data",
+)
+
+buck2_e2e_test(
+    name = "test_prelude_rules",
+    srcs = ["test_prelude_rules.rs"],
+    data_dir = "test_prelude_rules_data",
+)
+
+buck2_e2e_test(
+    name = "test_prelude_tools",
+    srcs = ["test_prelude_tools.rs"],
+    data_dir = "test_prelude_tools_data",
+    # The clang of the fbcode platform, for the tests that compile with a real clang; they run
+    # on Linux only. Open source has none: the tests take clang from `PATH` there.
+    env = {
+        # @oss-disable[end= ]: "CLANG": select({
+            # @oss-disable[end= ]: "DEFAULT": "",
+            # @oss-disable[end= ]: "ovr_config//os:linux": "$(location fbcode//third-party-buck/platform010/build/llvm-fb/21:bin/clang)",
+        # @oss-disable[end= ]: }),
+    },
+)

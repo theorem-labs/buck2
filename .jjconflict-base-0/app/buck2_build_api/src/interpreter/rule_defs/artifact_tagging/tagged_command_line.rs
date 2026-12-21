@@ -1,0 +1,101 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ *
+ * This source code is dual-licensed under either the MIT license found in the
+ * LICENSE-MIT file in the root directory of this source tree or the Apache
+ * License, Version 2.0 found in the LICENSE-APACHE file in the root directory
+ * of this source tree. You may select, at your option, one of the
+ * above-listed licenses.
+ */
+
+use allocative::Allocative;
+use derive_more::Display;
+use starlark::any::ProvidesStaticType;
+use starlark::environment::GlobalsBuilder;
+use starlark::starlark_complex_value;
+use starlark::values::Freeze;
+use starlark::values::NoSerialize;
+use starlark::values::StarlarkPagable;
+use starlark::values::StarlarkTypeExpr;
+use starlark::values::StarlarkValue;
+use starlark::values::Trace;
+use starlark::values::UnpackValue;
+use starlark::values::starlark_value;
+
+use super::StarlarkTaggedValue;
+use crate::interpreter::rule_defs::cmd_args::ArtifactPathMapper;
+use crate::interpreter::rule_defs::cmd_args::CommandLineArgLike;
+use crate::interpreter::rule_defs::cmd_args::CommandLineArtifactVisitor;
+use crate::interpreter::rule_defs::cmd_args::CommandLineBuilder;
+use crate::interpreter::rule_defs::cmd_args::WriteToFileMacroVisitor;
+use crate::interpreter::rule_defs::cmd_args::cmd_args_like::StarlarkCmdArgsLike;
+
+#[derive(
+    Debug,
+    Clone,
+    Trace,
+    Freeze,
+    Display,
+    ProvidesStaticType,
+    Allocative,
+    StarlarkPagable
+)]
+#[derive(NoSerialize)] // TODO make artifacts serializable
+#[display("StarlarkTaggedCommandLine({})", inner)]
+pub struct StarlarkTaggedCommandLine<'v> {
+    inner: StarlarkTaggedValue<'v>,
+}
+
+impl<'v> StarlarkTaggedCommandLine<'v> {
+    pub fn new(inner: StarlarkTaggedValue<'v>) -> Self {
+        Self { inner }
+    }
+}
+
+starlark_complex_value!(pub StarlarkTaggedCommandLine);
+
+/// Internal wrapper type returned by [`ArtifactTag.tag_artifacts()`](../ArtifactTag#artifacttagtag_artifacts)
+/// or [`ArtifactTag.tag_inputs()`](../ArtifactTag#artifacttagtag_inputs) for command-line values.
+///
+/// For complete documentation, see [Dep Files](https://buck2.build/docs/rule_authors/dep_files/).
+#[starlark_value(type = "TaggedCommandLine")]
+impl<'v> StarlarkValue<'v> for StarlarkTaggedCommandLine<'v> {
+    #[starlark(implements = StarlarkCmdArgsLike)]
+    fn cmd_args_like(this: &Self) -> &'v dyn CommandLineArgLike<'v> {
+        this
+    }
+}
+
+impl<'v> CommandLineArgLike<'v> for StarlarkTaggedCommandLine<'v> {
+    fn add_to_command_line(&self, fmt: &mut CommandLineBuilder<'v, '_>) -> buck2_error::Result<()> {
+        <&dyn CommandLineArgLike>::unpack_value_err(self.inner.value())?.add_to_command_line(fmt)
+    }
+
+    fn visit_artifacts(
+        &self,
+        visitor: &mut dyn CommandLineArtifactVisitor<'v>,
+    ) -> buck2_error::Result<()> {
+        let mut visitor = self.inner.wrap_visitor(visitor);
+
+        <&dyn CommandLineArgLike>::unpack_value_err(self.inner.value())?
+            .visit_artifacts(&mut visitor)
+    }
+
+    fn contains_arg_attr(&self) -> bool {
+        <StarlarkCmdArgsLike as StarlarkTypeExpr>::get(self.inner.value())
+            .is_some_and(|inner| inner.contains_arg_attr())
+    }
+
+    fn visit_write_to_file_macros(
+        &self,
+        visitor: &mut dyn WriteToFileMacroVisitor,
+        artifact_path_mapping: &dyn ArtifactPathMapper,
+    ) -> buck2_error::Result<()> {
+        <&dyn CommandLineArgLike>::unpack_value_err(self.inner.value())?
+            .visit_write_to_file_macros(visitor, artifact_path_mapping)
+    }
+}
+
+pub(crate) fn register_tagged_command_line(globals: &mut GlobalsBuilder) {
+    globals.type_symbol::<StarlarkTaggedCommandLine>();
+}

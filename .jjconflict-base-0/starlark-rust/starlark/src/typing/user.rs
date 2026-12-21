@@ -1,0 +1,495 @@
+/*
+ * Copyright 2019 The Starlark in Rust Authors.
+ * Copyright (c) Facebook, Inc. and its affiliates.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+use std::cmp::Ordering;
+use std::hash::Hash;
+use std::hash::Hasher;
+
+use allocative::Allocative;
+use dupe::Dupe;
+use mini_map::MiniFixedSortedMap;
+use pagable::Pagable;
+use starlark_syntax::codemap::Span;
+
+use crate::typing::Ty;
+use crate::typing::TyBasic;
+use crate::typing::TypingOracleCtx;
+use crate::typing::call_args::TyCallArgs;
+use crate::typing::callable::TyCallable;
+use crate::typing::error::TypingNoContextError;
+use crate::typing::error::TypingNoContextOrInternalError;
+use crate::typing::error::TypingOrInternalError;
+use crate::typing::starlark_value::TyStarlarkValue;
+use crate::values::types::type_instance_id::TypeInstanceId;
+
+#[derive(Debug, thiserror::Error)]
+enum TyUserError {
+    #[error("Type `{0}` specifies custom callable, but underlying `StarlarkValue` is not callable")]
+    CallableNotCallable(String),
+    #[error(
+        "Type `{0}` specifies custom indexable, but underlying `StarlarkValue` is not indexable"
+    )]
+    IndexableNotIndexable(String),
+    #[error("Type `{0}` specifies custom iterable, but underlying `StarlarkValue` is not iterable")]
+    IterableNotIterable(String),
+}
+
+/// Types of `[]` operator.
+#[derive(Allocative, Debug, Pagable)]
+pub struct TyUserIndex {
+    /// Type of index argument.
+    pub(crate) index: Ty,
+    /// Type of result.
+    pub(crate) result: Ty,
+}
+
+impl TyUserIndex {
+    /// Indexing with a value of type `index` yields a value of type `result`.
+    pub fn new(index: Ty, result: Ty) -> TyUserIndex {
+        TyUserIndex { index, result }
+    }
+}
+
+/// Optional parameters to [`TyUser::new`].
+#[derive(Default)]
+// This should be `#[non_exhaustive]`, but Rust does not allow initializing it with `..default()`.
+pub struct TyUserParams {
+    /// The fields of a value of this type, by name, besides the members of `base`.
+    pub fields: MiniFixedSortedMap<String, Ty>,
+    /// Set if more precise callable signature is known than `base` provides.
+    pub callable: Option<TyCallable>,
+    /// Set if more precise index signature is known than `base` provides.
+    pub index: Option<TyUserIndex>,
+    /// Set if more precise iter item is known than `base` provides.
+    pub iter_item: Option<Ty>,
+    /// This struct should only be constructed with `..default()`.
+    pub _non_exhaustive: (),
+}
+
+/// A user-defined type: the values of one Starlark type, its base, that have one id, and what
+/// is known of them that the base does not say. A record type is one: its base is `record`.
+#[derive(Allocative, Debug, derive_more::Display, Pagable)]
+#[display("{}", name)]
+pub struct TyUser {
+    name: String,
+    base: TyStarlarkValue,
+    id: TypeInstanceId,
+    fields: MiniFixedSortedMap<String, Ty>,
+    /// Set if more precise callable signature is known than `base` provides.
+    callable: Option<TyCallable>,
+    /// Set if more precise index signature is known than `base` provides.
+    index: Option<TyUserIndex>,
+    /// Set if more precise iter item is known than `base` provides.
+    iter_item: Option<Ty>,
+}
+
+impl TyUser {
+    /// Constructor.
+    pub fn new(
+        name: String,
+        base: TyStarlarkValue,
+        id: TypeInstanceId,
+        params: TyUserParams,
+    ) -> crate::Result<TyUser> {
+        let TyUserParams {
+            fields,
+            callable,
+            index,
+            iter_item,
+            _non_exhaustive: (),
+        } = params;
+        if callable.is_some() && !base.is_callable() {
+            return Err(crate::Error::new_native(TyUserError::CallableNotCallable(
+                name,
+            )));
+        }
+        if index.is_some() && !base.is_indexable() {
+            return Err(crate::Error::new_native(
+                TyUserError::IndexableNotIndexable(name),
+            ));
+        }
+        if iter_item.is_some() && base.iter_item().is_err() {
+            return Err(crate::Error::new_native(TyUserError::IterableNotIterable(
+                name,
+            )));
+        }
+        Ok(TyUser {
+            name,
+            base,
+            id,
+            fields,
+            callable,
+            index,
+            iter_item,
+        })
+    }
+}
+
+impl TyUser {
+    /// The Starlark type whose values this type's are.
+    pub(crate) fn base(&self) -> TyStarlarkValue {
+        self.base
+    }
+
+    pub(crate) fn id(&self) -> TypeInstanceId {
+        self.id
+    }
+}
+
+impl PartialEq for TyUser {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
+impl Eq for TyUser {}
+
+impl PartialOrd for TyUser {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// The order user-defined types are printed in: by name first.
+// TODO: two record types that are made at one call site are one type under two names. The
+// two are equal, and are not `Equal` here.
+impl Ord for TyUser {
+    fn cmp(&self, other: &Self) -> Ordering {
+        (&self.name, &self.fields, self.id).cmp(&(&other.name, &other.fields, other.id))
+    }
+}
+
+impl Hash for TyUser {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        // By what two are equal by. Not by the name: two record types that are made at one
+        // call site have one id and a name each.
+        self.id.hash(state);
+    }
+}
+
+impl TyUser {
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub(crate) fn attribute(&self, attr: &str) -> Result<Ty, TypingNoContextError> {
+        match self.base.attr_from_methods(attr) {
+            Ok(ty) => Ok(ty),
+            _ => match self.fields.get(attr) {
+                Some(ty) => Ok(ty.dupe()),
+                None => Err(TypingNoContextError),
+            },
+        }
+    }
+
+    pub(crate) fn index(
+        &self,
+        item: &TyBasic,
+        ctx: &TypingOracleCtx,
+    ) -> Result<Ty, TypingNoContextOrInternalError> {
+        if let Some(index) = &self.index {
+            if !ctx.intersects(&Ty::basic(item.dupe()), &index.index)? {
+                return Err(TypingNoContextOrInternalError::Typing);
+            }
+            Ok(index.result.dupe())
+        } else {
+            self.base.index(item, ctx)
+        }
+    }
+
+    pub(crate) fn iter_item(&self) -> Result<Ty, TypingNoContextError> {
+        if let Some(iter_item) = &self.iter_item {
+            Ok(iter_item.dupe())
+        } else {
+            self.base.iter_item()
+        }
+    }
+
+    pub(crate) fn validate_call(
+        &self,
+        span: Span,
+        args: &TyCallArgs,
+        oracle: TypingOracleCtx,
+    ) -> Result<Ty, TypingOrInternalError> {
+        if let Some(callable) = &self.callable {
+            callable.validate_call(span, args, oracle)
+        } else {
+            Ok(self.base.validate_call(span, oracle)?)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use allocative::Allocative;
+    use dupe::Dupe;
+    use starlark_derive::NoSerialize;
+    use starlark_derive::ProvidesStaticType;
+    use starlark_derive::StarlarkPagable;
+    use starlark_derive::starlark_module;
+    use starlark_derive::starlark_value;
+
+    use crate as starlark;
+    use crate::assert::Assert;
+    use crate::environment::GlobalsBuilder;
+    use crate::eval::Arguments;
+    use crate::eval::Evaluator;
+    use crate::typing::ParamSpec;
+    use crate::typing::Ty;
+    use crate::typing::TyStarlarkValue;
+    use crate::typing::TyUser;
+    use crate::typing::callable::TyCallable;
+    use crate::typing::user::TyUserParams;
+    use crate::values::Heap;
+    use crate::values::StarlarkTypeExpr;
+    use crate::values::StarlarkValue;
+    use crate::values::Value;
+    use crate::values::ValueOf;
+    use crate::values::namespace::Namespace;
+    use crate::values::typing::TypeInstanceId;
+
+    #[derive(
+        Debug,
+        derive_more::Display,
+        ProvidesStaticType,
+        Allocative,
+        NoSerialize,
+        StarlarkPagable
+    )]
+    #[display("fruit_callable")]
+    struct FruitCallable {
+        name: String,
+        #[starlark_pagable(pagable)]
+        ty_fruit_callable: Ty,
+        #[starlark_pagable(pagable)]
+        ty_fruit: Ty,
+    }
+
+    #[starlark_value(type = "fruit_callable")]
+    impl<'v> StarlarkValue<'v> for FruitCallable {
+        fn value_ty(this: &Self) -> Ty {
+            this.ty_fruit_callable.dupe()
+        }
+
+        fn eval_type(this: &Self) -> Option<Ty> {
+            Some(this.ty_fruit.dupe())
+        }
+
+        fn invoke(
+            _this: &Self,
+            _args: &Arguments<'v, '_>,
+            _eval: &mut Evaluator<'v, '_, '_>,
+        ) -> crate::Result<Value<'v>> {
+            unreachable!("not needed in tests, but typechecker requires it")
+        }
+    }
+
+    #[derive(
+        Debug,
+        derive_more::Display,
+        ProvidesStaticType,
+        Allocative,
+        NoSerialize,
+        StarlarkPagable
+    )]
+    struct Fruit {
+        name: String,
+    }
+
+    #[starlark_value(type = "fruit")]
+    impl<'v> StarlarkValue<'v> for Fruit {}
+
+    /// Value whose static type is a `TyUser`, and whose base only supports `+`, with a value
+    /// of the same type.
+    #[derive(
+        Debug,
+        derive_more::Display,
+        ProvidesStaticType,
+        Allocative,
+        NoSerialize,
+        StarlarkPagable
+    )]
+    #[display("coin")]
+    struct Coin;
+
+    #[starlark_value(type = "coin")]
+    impl<'v> StarlarkValue<'v> for Coin {
+        fn starlark_type_repr() -> Ty {
+            Ty::user(
+                TyUser::new(
+                    "Coin".to_owned(),
+                    TyStarlarkValue::new::<Coin>(),
+                    TypeInstanceId::for_test(&"coin"),
+                    TyUserParams::default(),
+                )
+                .unwrap(),
+            )
+        }
+
+        fn add(_this: &Self, _other: &Self) -> Coin {
+            unreachable!("only typechecked in tests")
+        }
+    }
+
+    #[starlark_module]
+    fn globals(globals: &mut GlobalsBuilder) {
+        fn fruit<'v>(name: &str, heap: Heap<'v>) -> starlark::Result<ValueOf<'v, FruitCallable>> {
+            let ty_fruit = Ty::user(TyUser::new(
+                name.to_owned(),
+                TyStarlarkValue::new::<Fruit>(),
+                TypeInstanceId::for_test(&("fruit", name)),
+                TyUserParams::default(),
+            )?);
+            let ty_fruit_callable = Ty::user(TyUser::new(
+                format!("fruit[{name}]"),
+                TyStarlarkValue::new::<FruitCallable>(),
+                TypeInstanceId::for_test(&("fruit_callable", name)),
+                TyUserParams {
+                    callable: Some(TyCallable::new(ParamSpec::empty(), ty_fruit.clone())),
+
+                    ..TyUserParams::default()
+                },
+            )?);
+            Ok(ValueOf::alloc(
+                heap,
+                FruitCallable {
+                    name: name.to_owned(),
+                    ty_fruit_callable,
+                    ty_fruit,
+                },
+            ))
+        }
+
+        fn mk_fruit() -> anyhow::Result<Fruit> {
+            panic!("not needed in test")
+        }
+
+        fn mk_coin<'v>() -> anyhow::Result<ValueOf<'v, Coin>> {
+            panic!("not needed in test")
+        }
+    }
+
+    /// Where a user-defined type is printed among the alternatives of a union.
+    #[test]
+    fn test_place_in_union() {
+        fn user(name: &str) -> Ty {
+            Ty::user(
+                TyUser::new(
+                    name.to_owned(),
+                    TyStarlarkValue::new::<Fruit>(),
+                    TypeInstanceId::for_test(&name),
+                    TyUserParams::default(),
+                )
+                .unwrap(),
+            )
+        }
+
+        let union = Ty::unions(vec![
+            Ty::set(Ty::int()),
+            Namespace::starlark_type_repr(),
+            user("pear"),
+            user("apple"),
+            Ty::any_struct(),
+            Ty::function(ParamSpec::empty(), Ty::none()),
+            Ty::dict(Ty::int(), Ty::string()),
+            Ty::starlark_value::<Fruit>(),
+            Ty::int(),
+        ]);
+        assert_eq!(
+            union.to_string(),
+            "fruit | int | dict[int, str] | def() -> None | struct(..) | apple | pear \
+             | namespace(..) | set[int]"
+        );
+    }
+
+    #[test]
+    fn test_ty_user_intersects_with_base_starlark_value() {
+        let mut a = Assert::new();
+        a.globals_add(globals);
+        a.pass(
+            r#"
+Pear = fruit("pear")
+
+def takes_pear(x: Pear):
+    pass
+
+def test():
+    # `Pear` is `TyUser` with base `TyStarlarkValue::new::<Fruit>`.
+    # `mk_fruit()` is `TyStarlarkValue::new::<Fruit>()`.
+    # They should intersect.
+    takes_pear(mk_fruit())
+"#,
+        );
+    }
+
+    #[test]
+    fn test_ty_user_bin_op_uses_base() {
+        let mut a = Assert::new();
+        a.globals_add(globals);
+        a.pass(
+            r#"
+def test():
+    mk_coin() + mk_coin()
+"#,
+        );
+        a.fail(
+            r#"
+def test():
+    mk_coin() - mk_coin()
+"#,
+            "Binary operator `-` is not available on the types `Coin` and `Coin`",
+        );
+    }
+
+    /// The base's `+` is written with its operand and result, which are the base's type, and
+    /// that is the `TyUser`: a value of the user type or of unknown type is taken, a value of
+    /// another type is not, and the result is of the user type.
+    #[test]
+    fn test_ty_user_typed_bin_op() {
+        let mut a = Assert::new();
+        a.globals_add(globals);
+        a.pass(
+            r#"
+def test(x):
+    mk_coin() + x
+"#,
+        );
+        a.fail(
+            r#"
+def test():
+    mk_coin() + mk_fruit()
+"#,
+            "Binary operator `+` is not available on the types `Coin` and `fruit`",
+        );
+        a.fail(
+            r#"
+Pear = fruit("pear")
+
+def test(pear: Pear):
+    mk_coin() + pear
+"#,
+            "Binary operator `+` is not available on the types `Coin` and `pear`",
+        );
+        a.fail(
+            r#"
+def test() -> str:
+    return mk_coin() + mk_coin()
+"#,
+            "Expected type `str` but got `Coin`",
+        );
+    }
+}

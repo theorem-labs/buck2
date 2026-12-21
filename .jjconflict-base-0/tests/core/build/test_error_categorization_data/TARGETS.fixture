@@ -1,0 +1,42 @@
+load(":defs.bzl", "action_fail", "bad_url", "declared_cas_artifact", "missing_outputs", "run_action", "run_with_output_trees", "slow")
+
+action_fail(
+    name = "action_fail",
+)
+
+missing_outputs(
+    name = "missing_outputs",
+)
+
+bad_url(
+    name = "bad_url",
+)
+
+run_action(
+    name = "run_action",
+)
+
+run_action(
+    name = "local_run_action",
+    local_only = True,
+)
+
+run_with_output_trees(
+    name = "empty_output_tree",
+)
+
+run_with_output_trees(
+    name = "mixed_output_trees",
+    include_nonempty_tree = True,
+)
+
+declared_cas_artifact(
+    name = "declared_tree",
+    digest = "0424991a08d1a857d9a4ea858b2f0c9d17f41abbc927d18a8147f0d9e708a77b:77",
+    is_tree = True,
+    use_case = "apple_build_infra_tools",
+)
+
+slow(
+    name = "slow_action",
+)

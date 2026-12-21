@@ -1,0 +1,21 @@
+[cells]
+  root = .
+  nano_prelude = nano_prelude
+
+[cell_aliases]
+  prelude = nano_prelude
+
+[external_cells]
+  nano_prelude = bundled
+
+[buildfile]
+  name=TARGETS.fixture
+
+[buck2]
+  materializations = deferred
+  sqlite_materializer_state = true
+  sqlite_materializer_state_version = 0
+  defer_write_actions = true
+
+[build]
+  execution_platforms = root//platforms:platforms
