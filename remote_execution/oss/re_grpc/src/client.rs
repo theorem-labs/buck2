@@ -2326,6 +2326,27 @@ where
     Ok(UploadResponse {})
 }
 
+/// What a build that stamped no revision into the binary reports as its version: a build of
+/// a developer's tree, or of a branch, which is the build of no release.
+pub(crate) const UNSTAMPED_TOOL_VERSION: &str = "unstamped";
+
+/// The version a binary whose build stamped `revision` reports to the service.
+///
+/// A release build stamps the revision it was built from into the binary, and
+/// `buck2_build_info::revision()` reads it back: the release workflow passes the release and
+/// its commit as `BUCK2_SET_EXPLICIT_VERSION`, so a `theorem-labs/buck2` release reports
+/// `release/2026-12-24.1-58bad19b5aed673152936d3837e704868a02a6f3` and an upstream release
+/// `2026-12-14-5dfdf1e344924cf034eeb3ef0352ad3ae6659022`. The service's record of a call
+/// then names the release of the client that made it.
+pub(crate) fn tool_version_of(revision: Option<&str>) -> &str {
+    revision.unwrap_or(UNSTAMPED_TOOL_VERSION)
+}
+
+/// The version this binary reports in the `tool_details` of every request it makes.
+fn tool_version() -> &'static str {
+    tool_version_of(buck2_build_info::revision())
+}
+
 fn with_re_metadata<T>(
     t: T,
     metadata: &RemoteExecutionMetadata,
@@ -2383,8 +2404,7 @@ fn with_re_metadata<T>(
         RequestMetadata {
             tool_details: Some(ToolDetails {
                 tool_name: "buck2".to_owned(),
-                // TODO(#503): Pull the BuckVersion::get_unique_id() from BuckDaemon
-                tool_version: "0.1.0".to_owned(),
+                tool_version: tool_version().to_owned(),
             }),
             action_id: "".to_owned(),
             tool_invocation_id: metadata

@@ -11,8 +11,11 @@
 //! Tests of the client against a server, over gRPC.
 
 use std::collections::HashSet;
+use std::sync::Once;
 use std::time::Duration;
 
+use buck2_build_info::BUCK2_BUILD_INFO;
+use buck2_build_info::Buck2BuildInfo;
 use buck2_re_configuration::Buck2OssReConfiguration;
 use futures::TryStreamExt;
 use prost::Message;
@@ -22,6 +25,7 @@ use re_grpc_proto::build::bazel::remote::execution::v2::Digest;
 use re_grpc_proto::build::bazel::remote::execution::v2::ExecuteRequest as GExecuteRequest;
 use re_grpc_proto::build::bazel::remote::execution::v2::FindMissingBlobsRequest;
 use re_grpc_proto::build::bazel::remote::execution::v2::GetActionResultRequest;
+use re_grpc_proto::build::bazel::remote::execution::v2::ToolDetails;
 use re_grpc_proto::build::bazel::remote::execution::v2::UpdateActionResultRequest;
 use re_grpc_proto::build::bazel::remote::execution::v2::digest_function;
 use re_grpc_proto::google::bytestream::ReadRequest;
@@ -29,6 +33,8 @@ use re_grpc_proto::google::bytestream::WriteRequest;
 
 use crate::client::REClient;
 use crate::client::REClientBuilder;
+use crate::client::UNSTAMPED_TOOL_VERSION;
+use crate::client::tool_version_of;
 use crate::digest::DigestFunction;
 use crate::digest::DigestFunctions;
 use crate::digest::TDigest;
@@ -602,4 +608,77 @@ async fn test_a_cache_that_does_not_give_its_capabilities_is_not_waited_for() ->
         1
     );
     Ok(())
+}
+
+/// The version of a release of this fork, as its release workflow stamps it into the binary:
+/// the release, then the commit it was cut from. The binary of `release/2026-12-24.1`
+/// reports this string from `buck2 --version`.
+const RELEASE: &str = "release/2026-12-24.1-58bad19b5aed673152936d3837e704868a02a6f3";
+
+/// Stamps `RELEASE` into this process as the revision its binary was built from, as the
+/// binary's `main` does at startup with what the release build passed it.
+fn stamp_the_release() {
+    static STAMPED: Once = Once::new();
+    STAMPED.call_once(|| {
+        BUCK2_BUILD_INFO.init(Buck2BuildInfo {
+            revision: Some(RELEASE),
+            win_internal_version: None,
+            release_timestamp: None,
+        })
+    });
+}
+
+/// The tool that each call of `call` named, as the service reads it off the call. A call the
+/// server did not get, or one that named no tool, fails the test.
+fn tools_named(server: &FakeServer, call: &str) -> Vec<ToolDetails> {
+    let metadata = server.request_metadata(call);
+    assert!(!metadata.is_empty(), "No {call} call");
+    metadata
+        .into_iter()
+        .map(|metadata| {
+            let metadata =
+                metadata.unwrap_or_else(|| panic!("A {call} call carries no request metadata"));
+            metadata
+                .tool_details
+                .unwrap_or_else(|| panic!("A {call} call names no tool"))
+        })
+        .collect()
+}
+
+/// Every call names the release this binary was built from, so that the service's record of
+/// a call tells the clients of one release from the clients of another.
+#[tokio::test]
+async fn test_every_call_names_the_release_this_binary_was_built_from() -> anyhow::Result<()> {
+    stamp_the_release();
+    let function = DigestFunction::Sha256;
+    let server = FakeServer::new(&[function]);
+    let client = connect(&server, [function]).await?;
+    make_every_call(&server, &client, function).await?;
+
+    for call in [
+        "FindMissingBlobs",
+        "BatchUpdateBlobs",
+        "BatchReadBlobs",
+        "Write",
+        "Read",
+        "GetActionResult",
+        "UpdateActionResult",
+        "Execute",
+    ] {
+        for tool in tools_named(&server, call) {
+            assert_eq!(tool.tool_name, "buck2", "{call}");
+            assert_eq!(tool.tool_version, RELEASE, "{call}");
+        }
+    }
+    Ok(())
+}
+
+/// A build that stamped no revision names no release, and never a version that every build
+/// would share: a client of such a version tells the service nothing about what it is.
+#[test]
+fn test_a_build_that_stamped_no_revision_names_no_release() {
+    assert_eq!(tool_version_of(Some(RELEASE)), RELEASE);
+    assert_eq!(tool_version_of(None), UNSTAMPED_TOOL_VERSION);
+    assert_ne!(tool_version_of(None), "0.1.0");
+    assert!(!tool_version_of(None).is_empty());
 }

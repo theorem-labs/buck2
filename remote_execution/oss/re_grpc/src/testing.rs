@@ -42,6 +42,7 @@ use re_grpc_proto::build::bazel::remote::execution::v2::GetTreeRequest;
 use re_grpc_proto::build::bazel::remote::execution::v2::GetTreeResponse;
 use re_grpc_proto::build::bazel::remote::execution::v2::RegisterChunkMappingRequest;
 use re_grpc_proto::build::bazel::remote::execution::v2::RegisterChunkMappingResponse;
+use re_grpc_proto::build::bazel::remote::execution::v2::RequestMetadata;
 use re_grpc_proto::build::bazel::remote::execution::v2::ServerCapabilities;
 use re_grpc_proto::build::bazel::remote::execution::v2::SpliceBlobRequest;
 use re_grpc_proto::build::bazel::remote::execution::v2::SpliceBlobResponse;
@@ -113,6 +114,9 @@ struct State {
     action_results: HashMap<(DigestFunction, String), ActionResult>,
     /// The messages of the requests so far, encoded, with the name of their call.
     requests: Vec<(&'static str, Vec<u8>)>,
+    /// The `RequestMetadata` of the calls so far, with the name of each call, and nothing
+    /// for a call that carried no such header.
+    request_metadata: Vec<(&'static str, Option<RequestMetadata>)>,
 }
 
 #[derive(Clone)]
@@ -298,12 +302,36 @@ impl FakeServer {
             .collect()
     }
 
+    /// The `RequestMetadata` of the calls of `call` so far, one for each such call, in the
+    /// order they came in, and nothing for a call that carried no such header.
+    pub(crate) fn request_metadata(&self, call: &str) -> Vec<Option<RequestMetadata>> {
+        let state = self.state.lock().unwrap();
+        state
+            .request_metadata
+            .iter()
+            .filter(|(name, _)| *name == call)
+            .map(|(_, metadata)| metadata.clone())
+            .collect()
+    }
+
     fn keep(&self, call: &'static str, message: &impl Message) {
         let mut state = self.state.lock().unwrap();
         state.requests.push((call, message.encode_to_vec()));
     }
 
+    /// Keeps the `RequestMetadata` that `request` carries, as the service reads it off a call.
+    fn keep_metadata<T>(&self, call: &'static str, request: &Request<T>) {
+        let metadata = request
+            .metadata()
+            .get_bin("build.bazel.remote.execution.v2.requestmetadata-bin")
+            .and_then(|header| header.to_bytes().ok())
+            .and_then(|encoded| RequestMetadata::decode(encoded).ok());
+        let mut state = self.state.lock().unwrap();
+        state.request_metadata.push((call, metadata));
+    }
+
     fn unary<T: Message>(&self, call: &'static str, request: Request<T>) -> T {
+        self.keep_metadata(call, &request);
         let message = request.into_inner();
         self.keep(call, &message);
         message
@@ -502,6 +530,7 @@ impl ByteStream for FakeServer {
         &self,
         request: Request<Streaming<WriteRequest>>,
     ) -> Result<Response<WriteResponse>, tonic::Status> {
+        self.keep_metadata("Write", &request);
         let requests: Vec<WriteRequest> = request.into_inner().try_collect().await?;
         requests
             .iter()
