@@ -10,7 +10,10 @@
 
 //! Tests of the client against a server, over gRPC.
 
+use std::collections::BTreeSet;
 use std::collections::HashSet;
+use std::env;
+use std::process::Command;
 use std::sync::Once;
 use std::time::Duration;
 
@@ -33,8 +36,6 @@ use re_grpc_proto::google::bytestream::WriteRequest;
 
 use crate::client::REClient;
 use crate::client::REClientBuilder;
-use crate::client::UNSTAMPED_TOOL_VERSION;
-use crate::client::tool_version_of;
 use crate::digest::DigestFunction;
 use crate::digest::DigestFunctions;
 use crate::digest::TDigest;
@@ -645,17 +646,34 @@ fn tools_named(server: &FakeServer, call: &str) -> Vec<ToolDetails> {
         .collect()
 }
 
-/// Every call names the release this binary was built from, so that the service's record of
-/// a call tells the clients of one release from the clients of another.
+/// Every call that this client makes names the release the binary was built from, so that
+/// the service's record of a call tells the clients of one release from the clients of
+/// another. The calls held to it are every call the client makes: the test fails if it made
+/// one that is not in the list.
 #[tokio::test]
 async fn test_every_call_names_the_release_this_binary_was_built_from() -> anyhow::Result<()> {
     stamp_the_release();
     let function = DigestFunction::Sha256;
-    let server = FakeServer::new(&[function]);
+    // A server that leaves the action to `WaitExecution`, so that the call which resumes an
+    // execution, built on its own rather than with the one that started it, is made here.
+    let server = FakeServer::new(&[function]).resuming_execution();
     let client = connect(&server, [function]).await?;
-    make_every_call(&server, &client, function).await?;
+    let blobs = make_every_call(&server, &client, function).await?;
 
-    for call in [
+    // A second blob of the size that goes in a stream, so that one download makes more than
+    // one `Read`: a download builds its metadata once and gives it to each read it makes,
+    // which is how a read that resumes an interrupted one carries it too.
+    let other = vec![3; 4 * BATCH];
+    let other_digest = digest_of(function, &other);
+    upload(&client, &[(&other, &other_digest)]).await?;
+    download(&client, &[&blobs.large_digest, &other_digest]).await?;
+    assert!(
+        count::<ReadRequest>(&server, "Read") > 1,
+        "one read is no evidence about the next"
+    );
+
+    let held_to_the_release = [
+        "GetCapabilities",
         "FindMissingBlobs",
         "BatchUpdateBlobs",
         "BatchReadBlobs",
@@ -664,21 +682,56 @@ async fn test_every_call_names_the_release_this_binary_was_built_from() -> anyho
         "GetActionResult",
         "UpdateActionResult",
         "Execute",
-    ] {
+        "WaitExecution",
+    ];
+    for call in held_to_the_release {
         for tool in tools_named(&server, call) {
             assert_eq!(tool.tool_name, "buck2", "{call}");
             assert_eq!(tool.tool_version, RELEASE, "{call}");
         }
     }
+    let made: BTreeSet<&str> = server.calls().into_iter().collect();
+    assert_eq!(
+        made,
+        BTreeSet::from(held_to_the_release),
+        "a call was made that nothing holds to the release"
+    );
     Ok(())
 }
 
-/// A build that stamped no revision names no release, and never a version that every build
-/// would share: a client of such a version tells the service nothing about what it is.
-#[test]
-fn test_a_build_that_stamped_no_revision_names_no_release() {
-    assert_eq!(tool_version_of(Some(RELEASE)), RELEASE);
-    assert_eq!(tool_version_of(None), UNSTAMPED_TOOL_VERSION);
-    assert_ne!(tool_version_of(None), "0.1.0");
-    assert!(!tool_version_of(None).is_empty());
+/// Tells the child process of the test below to run the test itself. A process is stamped
+/// once, and the test above stamps it, so the build that stamped nothing is tried in a
+/// process of its own.
+const UNSTAMPED_CHILD: &str = "BUCK2_RE_GRPC_TEST_UNSTAMPED_CHILD";
+
+const UNSTAMPED_TEST: &str = "tests::test_a_build_that_stamped_no_revision_sends_unstamped";
+
+/// A build that stamped no revision sends `unstamped` on the wire: the record of its calls
+/// says that it names no release, and never a version that every build would share.
+#[tokio::test]
+async fn test_a_build_that_stamped_no_revision_sends_unstamped() -> anyhow::Result<()> {
+    if env::var_os(UNSTAMPED_CHILD).is_none() {
+        let status = Command::new(env::current_exe()?)
+            .args([UNSTAMPED_TEST, "--exact", "--nocapture"])
+            .env(UNSTAMPED_CHILD, "1")
+            .status()?;
+        assert!(
+            status.success(),
+            "{UNSTAMPED_TEST} failed in its own process"
+        );
+        return Ok(());
+    }
+
+    let function = DigestFunction::Sha256;
+    let server = FakeServer::new(&[function]);
+    let client = connect(&server, [function]).await?;
+    missing(&client, &[&digest_of(function, b"blob")]).await?;
+
+    for call in ["GetCapabilities", "FindMissingBlobs"] {
+        for tool in tools_named(&server, call) {
+            assert_eq!(tool.tool_name, "buck2", "{call}");
+            assert_eq!(tool.tool_version, "unstamped", "{call}");
+        }
+    }
+    Ok(())
 }

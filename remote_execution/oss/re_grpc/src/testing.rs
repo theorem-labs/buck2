@@ -125,6 +125,9 @@ pub(crate) struct FakeServer {
     functions: Vec<DigestFunction>,
     capabilities: ServerCapabilities,
     keeps_its_capabilities_to_itself: bool,
+    /// Names the operation of an action and closes the stream, instead of running it there,
+    /// so that a client resumes it with `WaitExecution`.
+    resumes_execution: bool,
 }
 
 impl FakeServer {
@@ -161,6 +164,7 @@ impl FakeServer {
             functions: functions.to_vec(),
             capabilities,
             keeps_its_capabilities_to_itself: false,
+            resumes_execution: false,
         }
     }
 
@@ -185,6 +189,13 @@ impl FakeServer {
     /// The server as one that never answers when asked for its capabilities.
     pub(crate) fn keeping_its_capabilities_to_itself(mut self) -> Self {
         self.keeps_its_capabilities_to_itself = true;
+        self
+    }
+
+    /// The server as one that names the operation of an action and closes the stream before
+    /// the action is done, so that a client resumes it with `WaitExecution`.
+    pub(crate) fn resuming_execution(mut self) -> Self {
+        self.resumes_execution = true;
         self
     }
 
@@ -380,6 +391,26 @@ fn to_status(result: Result<(), tonic::Status>) -> Option<Status> {
 fn empty_action_result() -> ActionResult {
     ActionResult {
         execution_metadata: Some(ExecutedActionMetadata::default()),
+        ..Default::default()
+    }
+}
+
+/// The name the server gives the operation of an action it is asked to execute.
+const OPERATION: &str = "operations/1";
+
+/// The operation of an action that is done, carrying the result of the action.
+fn done_operation() -> Operation {
+    let response = ExecuteResponse {
+        result: Some(empty_action_result()),
+        ..Default::default()
+    };
+    Operation {
+        name: OPERATION.to_owned(),
+        done: true,
+        result: Some(operation::Result::Response(prost_types::Any {
+            type_url: String::new(),
+            value: response.encode_to_vec(),
+        })),
         ..Default::default()
     }
 }
@@ -596,7 +627,8 @@ impl Execution for FakeServer {
     type WaitExecutionStream = BoxStream<'static, Result<Operation, tonic::Status>>;
 
     /// Runs an action that is in the CAS under the function of the request: it is done by
-    /// the time it is asked for.
+    /// the time it is asked for. A server that resumes execution instead names the operation
+    /// and closes the stream, which leaves the action to `WaitExecution`.
     async fn execute(
         &self,
         request: Request<ExecuteRequest>,
@@ -609,26 +641,37 @@ impl Execution for FakeServer {
                 "The action is not in the CAS",
             ));
         }
-        let response = ExecuteResponse {
-            result: Some(empty_action_result()),
-            ..Default::default()
+        let operation = if self.resumes_execution {
+            Operation {
+                name: OPERATION.to_owned(),
+                ..Default::default()
+            }
+        } else {
+            done_operation()
         };
-        let done = Operation {
-            name: "operations/1".to_owned(),
-            done: true,
-            result: Some(operation::Result::Response(prost_types::Any {
-                type_url: String::new(),
-                value: response.encode_to_vec(),
-            })),
-            ..Default::default()
-        };
-        Ok(Response::new(futures::stream::iter([Ok(done)]).boxed()))
+        Ok(Response::new(
+            futures::stream::iter([Ok(operation)]).boxed(),
+        ))
     }
 
+    /// The operation that a server which resumes execution named: it is done by the time it
+    /// is asked for.
     async fn wait_execution(
         &self,
-        _request: Request<WaitExecutionRequest>,
+        request: Request<WaitExecutionRequest>,
     ) -> Result<Response<Self::WaitExecutionStream>, tonic::Status> {
-        Err(tonic::Status::unimplemented("WaitExecution"))
+        let request = self.unary("WaitExecution", request);
+        if !self.resumes_execution {
+            return Err(tonic::Status::unimplemented("WaitExecution"));
+        }
+        if request.name != OPERATION {
+            return Err(tonic::Status::not_found(format!(
+                "No such operation: {}",
+                request.name
+            )));
+        }
+        Ok(Response::new(
+            futures::stream::iter([Ok(done_operation())]).boxed(),
+        ))
     }
 }

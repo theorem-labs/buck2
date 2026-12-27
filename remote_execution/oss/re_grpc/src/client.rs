@@ -421,7 +421,14 @@ impl ServerOfCapabilities<'_> {
         }
 
         let response = client
-            .get_capabilities(self.names.get_capabilities())
+            .get_capabilities(with_re_metadata(
+                self.names.get_capabilities(),
+                &RemoteExecutionMetadata::default(),
+                // The metadata of the internal API carries the use case, and a client asks a
+                // server what it can do before it has one. The metadata of the OSS API
+                // carries the tool, which this call says as every other call does.
+                false,
+            ))
             .await
             .context("Failed to query capabilities of remote")
             .map_err(normalize_re_error)?;
@@ -2326,11 +2333,7 @@ where
     Ok(UploadResponse {})
 }
 
-/// What a build that stamped no revision into the binary reports as its version: a build of
-/// a developer's tree, or of a branch, which is the build of no release.
-pub(crate) const UNSTAMPED_TOOL_VERSION: &str = "unstamped";
-
-/// The version a binary whose build stamped `revision` reports to the service.
+/// The version this binary reports in the `tool_details` of every request it makes.
 ///
 /// A release build stamps the revision it was built from into the binary, and
 /// `buck2_build_info::revision()` reads it back: the release workflow passes the release and
@@ -2338,13 +2341,13 @@ pub(crate) const UNSTAMPED_TOOL_VERSION: &str = "unstamped";
 /// `release/2026-12-24.1-58bad19b5aed673152936d3837e704868a02a6f3` and an upstream release
 /// `2026-12-14-5dfdf1e344924cf034eeb3ef0352ad3ae6659022`. The service's record of a call
 /// then names the release of the client that made it.
-pub(crate) fn tool_version_of(revision: Option<&str>) -> &str {
-    revision.unwrap_or(UNSTAMPED_TOOL_VERSION)
-}
-
-/// The version this binary reports in the `tool_details` of every request it makes.
+///
+/// A build that stamped no revision is the build of no release — a developer's tree, or a
+/// branch — and says so, rather than a version that every build of every release shares.
+/// Neither this nor the `0.1.0` of an older binary says that a build lacks a fix: it says
+/// that the record does not name the build.
 fn tool_version() -> &'static str {
-    tool_version_of(buck2_build_info::revision())
+    buck2_build_info::revision().unwrap_or("unstamped")
 }
 
 fn with_re_metadata<T>(
