@@ -13,6 +13,7 @@
 use std::collections::BTreeSet;
 use std::collections::HashSet;
 use std::env;
+use std::fs;
 use std::process::Command;
 use std::sync::Once;
 use std::time::Duration;
@@ -660,17 +661,37 @@ async fn test_every_call_names_the_release_this_binary_was_built_from() -> anyho
     let client = connect(&server, [function]).await?;
     let blobs = make_every_call(&server, &client, function).await?;
 
-    // A second blob of the size that goes in a stream, so that one download makes more than
-    // one `Read`: a download builds its metadata once and gives it to each read it makes,
-    // which is how a read that resumes an interrupted one carries it too.
+    // A second blob of the size that goes in a stream, so that one download reads two of
+    // them: a download builds its metadata once and gives it to each read it makes, which is
+    // how a read that resumes an interrupted one carries it too.
     let other = vec![3; 4 * BATCH];
     let other_digest = digest_of(function, &other);
     upload(&client, &[(&other, &other_digest)]).await?;
+    let read_before = count::<ReadRequest>(&server, "Read");
     download(&client, &[&blobs.large_digest, &other_digest]).await?;
-    assert!(
-        count::<ReadRequest>(&server, "Read") > 1,
-        "one read is no evidence about the next"
+    let reads = server.requests::<ReadRequest>("Read");
+    let tools = tools_named(&server, "Read");
+    assert_eq!(
+        reads.len(),
+        tools.len(),
+        "a read the server kept no metadata of"
     );
+    let named = |digest: &TDigest| format!("main/blobs/{}/{}", digest.hash, digest.size_in_bytes);
+    let mut of_this_download: Vec<&str> = reads[read_before..]
+        .iter()
+        .map(|read| read.resource_name.as_str())
+        .collect();
+    of_this_download.sort();
+    let mut both_blobs = [named(&blobs.large_digest), named(&other_digest)];
+    both_blobs.sort();
+    assert_eq!(
+        of_this_download, both_blobs,
+        "the one download read both blobs, and nothing else"
+    );
+    for tool in &tools[read_before..] {
+        assert_eq!(tool.tool_name, "buck2", "Read");
+        assert_eq!(tool.tool_version, RELEASE, "Read");
+    }
 
     let held_to_the_release = [
         "GetCapabilities",
@@ -706,18 +727,37 @@ const UNSTAMPED_CHILD: &str = "BUCK2_RE_GRPC_TEST_UNSTAMPED_CHILD";
 
 const UNSTAMPED_TEST: &str = "tests::test_a_build_that_stamped_no_revision_sends_unstamped";
 
+/// Names the file in which the child process writes [`HELD_TO_ITS_VERSION`], once it has
+/// held a real call of its own to the version it sends. A successful exit says nothing by
+/// itself: a runner that matches no test of that name runs nothing and exits successfully.
+const UNSTAMPED_SENTINEL: &str = "BUCK2_RE_GRPC_TEST_UNSTAMPED_SENTINEL";
+
+/// What the child writes there, once it has made its assertions.
+const HELD_TO_ITS_VERSION: &str = "the build that stamped nothing was held to its version";
+
 /// A build that stamped no revision sends `unstamped` on the wire: the record of its calls
 /// says that it names no release, and never a version that every build would share.
 #[tokio::test]
 async fn test_a_build_that_stamped_no_revision_sends_unstamped() -> anyhow::Result<()> {
     if env::var_os(UNSTAMPED_CHILD).is_none() {
+        // A directory of this run alone, so that nothing left by another run, or inherited
+        // from one, can stand in for what the child writes.
+        let kept = tempfile::tempdir()?;
+        let sentinel = kept.path().join("held-to-its-version");
+        assert!(!sentinel.exists(), "the sentinel is the child's to write");
         let status = Command::new(env::current_exe()?)
             .args([UNSTAMPED_TEST, "--exact", "--nocapture"])
             .env(UNSTAMPED_CHILD, "1")
+            .env(UNSTAMPED_SENTINEL, &sentinel)
             .status()?;
         assert!(
             status.success(),
             "{UNSTAMPED_TEST} failed in its own process"
+        );
+        assert_eq!(
+            fs::read_to_string(&sentinel).unwrap_or_default(),
+            HELD_TO_ITS_VERSION,
+            "{UNSTAMPED_TEST} made no assertion in its own process"
         );
         return Ok(());
     }
@@ -728,10 +768,13 @@ async fn test_a_build_that_stamped_no_revision_sends_unstamped() -> anyhow::Resu
     missing(&client, &[&digest_of(function, b"blob")]).await?;
 
     for call in ["GetCapabilities", "FindMissingBlobs"] {
-        for tool in tools_named(&server, call) {
+        let tools = tools_named(&server, call);
+        assert!(!tools.is_empty(), "No {call} call");
+        for tool in tools {
             assert_eq!(tool.tool_name, "buck2", "{call}");
             assert_eq!(tool.tool_version, "unstamped", "{call}");
         }
     }
+    fs::write(env::var(UNSTAMPED_SENTINEL)?, HELD_TO_ITS_VERSION)?;
     Ok(())
 }
