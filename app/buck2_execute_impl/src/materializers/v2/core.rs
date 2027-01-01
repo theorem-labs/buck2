@@ -144,7 +144,6 @@ use crate::materializers::v2::tree::Effects;
 use crate::materializers::v2::tree::Expect;
 use crate::materializers::v2::tree::Hold;
 use crate::materializers::v2::tree::Lookup;
-use crate::materializers::v2::tree::ReadHold;
 use crate::materializers::v2::tree::RequestId;
 use crate::materializers::v2::tree::Tracked;
 use crate::materializers::v2::tree::TreeChange;
@@ -462,16 +461,10 @@ impl<T: IoHandler + Allocative> DiskStateMaterializer<T> {
             },
             reply,
         })?;
-        match answer.await.map_err(|_| stopped())? {
-            Ok(hold) => {
-                guard.put(Hold::Read(hold));
-                Ok(())
-            }
-            Err((hold, e)) => {
-                guard.put(Hold::Write(hold));
-                Err(e)
-            }
-        }
+        let (answered, outcome) = answer.await.map_err(|_| stopped())?;
+        let hold = answered.hold.lock().take();
+        guard.put(hold.expect("the answer to a report holds its root"));
+        outcome
     }
 
     /// Puts one content root on disk, or finds it there: the root's lease in read mode on
@@ -621,6 +614,15 @@ impl<T: IoHandler + Allocative> DiskStateMaterializer<T> {
     pub(crate) async fn pending_access_times(&self) -> buck2_error::Result<usize> {
         self.on_processor(|processor| processor.pending_access_times())
             .await
+    }
+
+    /// Keeps the processor from taking another command until the returned sender is dropped, so
+    /// that what is sent to it meanwhile is certain to be unanswered.
+    #[cfg(test)]
+    pub(crate) fn pause(&self) -> buck2_error::Result<std::sync::mpsc::Sender<()>> {
+        let (resume, paused) = std::sync::mpsc::channel();
+        let _ignored = self.sender.on_processor(move |_| paused.recv())?;
+        Ok(resume)
     }
 
     /// Puts a root's files into the store: content not known to be in the CAS, entering the
@@ -1812,12 +1814,13 @@ enum Command {
         id: RequestId,
         requests: Vec<Acquisition>,
     },
-    /// The root held holds `node` now; the hold comes back as a read hold, or as it was when the
-    /// tree refuses the report.
+    /// The root held holds `node` now. The answer holds the root for reading, or still for
+    /// writing when the tree refuses the report; it does so through a guard, so that a reporter
+    /// dropped before it reads the answer releases the root.
     Report {
         hold: WriteHold,
         node: Tracked,
-        reply: oneshot::Sender<Result<ReadHold, (WriteHold, buck2_error::Error)>>,
+        reply: oneshot::Sender<(RootGuard, buck2_error::Result<()>)>,
     },
     /// From a guard's drop. The tasks ran under one of the write holds.
     Release { holds: Vec<Hold>, tasks: Vec<Task> },
@@ -2109,10 +2112,10 @@ impl Processor {
                 self.apply(effects);
             }
             Command::Report { hold, node, reply } => {
-                let outcome = match self.tree.report(hold, node) {
+                let (hold, outcome) = match self.tree.report(hold, node) {
                     Ok((hold, effects)) => {
                         self.apply(effects);
-                        Ok(hold)
+                        (Hold::Read(hold), Ok(()))
                     }
                     Err((hold, disagreement)) => {
                         let e = internal_error!(
@@ -2120,17 +2123,10 @@ impl Processor {
                             hold.path(),
                             disagreement.root
                         );
-                        Err((hold, e))
+                        (Hold::Write(hold), Err(e))
                     }
                 };
-                if let Err(unreceived) = reply.send(outcome) {
-                    // The reporter is gone; what it held is released here.
-                    let effects = match unreceived {
-                        Ok(hold) => self.tree.release_read(hold),
-                        Err((hold, _)) => self.tree.release_write(hold, Vec::new()),
-                    };
-                    self.apply(effects);
-                }
+                let _ignored = reply.send((self.guard(hold), outcome));
             }
             Command::Release { holds, tasks } => {
                 let mut tasks = Some(tasks);
@@ -2176,7 +2172,7 @@ impl Processor {
                     .into_iter()
                     .map(|(path, as_of)| {
                         let hold = self.tree.hold_for_reading(path, as_of)?;
-                        Some(self.read_guard(hold))
+                        Some(self.guard(Hold::Read(hold)))
                     })
                     .collect();
                 let _ignored = reply.send(held);
@@ -2188,7 +2184,7 @@ impl Processor {
                         let candidates = self.index.holders(&digest);
                         candidates.into_iter().find_map(|path| {
                             let hold = self.tree.hold_for_reading(path.clone(), None)?;
-                            Some((path, self.read_guard(hold)))
+                            Some((path, self.guard(Hold::Read(hold))))
                         })
                     })
                     .collect();
@@ -2200,12 +2196,12 @@ impl Processor {
         true
     }
 
-    /// A guard for a read hold the tree handed out.
-    fn read_guard(&self, hold: ReadHold) -> RootGuard {
+    /// A guard for a hold the tree handed out outside a grant.
+    fn guard(&self, hold: Hold) -> RootGuard {
         RootGuard {
             sender: self.sender.dupe(),
             path: hold.path().to_buf(),
-            hold: Mutex::new(Some(Hold::Read(hold))),
+            hold: Mutex::new(Some(hold)),
             displaced: Mutex::new(None),
         }
     }
@@ -2385,6 +2381,8 @@ mod tests {
     use buck2_execute::directory::ActionDirectoryMember;
     use buck2_execute::directory::new_symlink;
     use buck2_fs::paths::forward_rel_path::ForwardRelativePath;
+    use buck2_util::threads::ignore_stack_overflow_checks_for_future;
+    use tokio::time::timeout;
 
     use super::*;
     use crate::materializers::v2::symlink_targets::LinkType;
@@ -2677,5 +2675,53 @@ mod tests {
         assert!(disjoint(&[(path("a/b"), Want::Write), (path("a-b"), Want::Write)]).is_ok());
         assert!(disjoint(&[(path("a"), Want::Write), (path("a/b"), Want::Write)]).is_err());
         assert!(disjoint(&[(path("a"), Want::Write), (path("a"), Want::Write)]).is_err());
+    }
+
+    /// A refused report is answered with the write hold, which an answer nobody reads releases
+    /// as it does the read hold of an accepted one.
+    #[tokio::test]
+    async fn test_a_reporter_dropped_before_it_reads_a_refusal_releases_its_root()
+    -> buck2_error::Result<()> {
+        ignore_stack_overflow_checks_for_future(async {
+            let temp = ProjectRootTemp::new()?;
+            let dm = DiskStateMaterializer::testing_new(temp.path().dupe())?;
+            let (d, a) = (path("buck-out/v2/gen/d"), path("buck-out/v2/gen/d/a"));
+
+            let lease = dm.prepare_outputs(vec![a.clone()]).await?;
+            let payload = DeclareArtifactPayload {
+                path: a,
+                artifact: ArtifactValue::new(file("A"), None),
+            };
+            dm.declare_existing(&lease, vec![payload]).await?;
+            drop(lease);
+
+            // A write of `d` that leaves `d/a` alone, and then reports other content for it.
+            let want = Want::Content(dir(&[("a", "A"), ("b", "B")]), LinkTypes::Untyped);
+            let (mut answers, withdraw) = dm.acquire(vec![(d.clone(), want)])?;
+            let guard = dm.take(answers.pop().expect("one want")).await?;
+            withdraw.disarm();
+            let resume = dm.pause()?;
+            let mut reporting = Box::pin(dm.report(
+                &guard,
+                dir(&[("a", "other"), ("b", "B")]),
+                LinkTypes::Untyped,
+                ArtifactClassification::IntermediateOnly,
+            ));
+            assert!(futures::poll!(&mut reporting).is_pending());
+            assert!(!guard.holds_for_writing(), "the report took the hold along");
+            drop(resume);
+            // Queued behind the report, so the processor has answered that one by now.
+            assert!(!dm.has_artifact_at(d.clone()).await?, "the tree refused it");
+            drop(reporting);
+            drop(guard);
+
+            let next = timeout(Duration::from_secs(1), dm.prepare_outputs(vec![d]))
+                .await
+                .expect("nothing holds `d` any more")?;
+            drop(next);
+            dm.abort();
+            Ok(())
+        })
+        .await
     }
 }
