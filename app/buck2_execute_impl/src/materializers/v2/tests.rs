@@ -784,6 +784,45 @@ async fn test_a_dropped_request_hands_its_download_to_the_next() -> buck2_error:
     .await
 }
 
+/// An action can be cancelled after the processor answered its report and before it read the
+/// answer. The root is then free for the next producer, as after any other drop of a lease.
+#[tokio::test]
+async fn test_a_reporter_dropped_before_it_reads_the_answer_releases_its_root()
+-> buck2_error::Result<()> {
+    ignore_stack_overflow_checks_for_future(async {
+        let temp = ProjectRootTemp::new()?;
+        let (dm, _io) = make(temp.path(), None, None);
+        let p = path("buck-out/v2/gen/out");
+
+        let lease = dm.prepare_outputs(vec![p.clone()]).await?;
+        let resume = dm.pause()?;
+        let mut reporting = dm.declare_existing(
+            &lease,
+            vec![DeclareArtifactPayload {
+                path: p.clone(),
+                artifact: file("A"),
+            }],
+        );
+        assert!(futures::poll!(&mut reporting).is_pending());
+        drop(resume);
+        // Queued behind the report, so the processor has answered that one by now.
+        assert!(
+            dm.has_artifact_at(p.clone()).await?,
+            "the one poll sent the report"
+        );
+        drop(reporting);
+        drop(lease);
+
+        let next = timeout(SLOW, dm.prepare_outputs(vec![p]))
+            .await
+            .expect("nothing holds `out` any more")?;
+        drop(next);
+        abort(dm);
+        Ok(())
+    })
+    .await
+}
+
 #[tokio::test]
 async fn test_a_handed_over_download_restarts_when_the_plans_type_its_links_differently()
 -> buck2_error::Result<()> {
