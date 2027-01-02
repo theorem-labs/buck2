@@ -61,6 +61,7 @@ use re_grpc_proto::build::bazel::remote::execution::v2::ToolDetails;
 use re_grpc_proto::build::bazel::remote::execution::v2::WaitExecutionRequest;
 use re_grpc_proto::build::bazel::remote::execution::v2::action_cache_client::ActionCacheClient;
 use re_grpc_proto::build::bazel::remote::execution::v2::batch_update_blobs_request::Request;
+use re_grpc_proto::build::bazel::remote::execution::v2::batch_update_blobs_response;
 use re_grpc_proto::build::bazel::remote::execution::v2::capabilities_client::CapabilitiesClient;
 use re_grpc_proto::build::bazel::remote::execution::v2::compressor;
 use re_grpc_proto::build::bazel::remote::execution::v2::content_addressable_storage_client::ContentAddressableStorageClient;
@@ -2136,6 +2137,28 @@ where
     Ok(())
 }
 
+/// The error of a batch of which the server did not store every blob. [`retry`] decides by its
+/// code, so a blob that no retry can store gives the code.
+fn batch_upload_error(failed: &[batch_update_blobs_response::Response]) -> anyhow::Error {
+    let code = failed
+        .iter()
+        .map(|r| tonic::Code::from_i32(r.status.as_ref().map_or(0, |s| s.code)))
+        .min_by_key(|code| is_retryable(&tonic::Status::new(*code, "").into()))
+        .unwrap_or(tonic::Code::Unknown);
+    let failures: Vec<String> = failed
+        .iter()
+        .map(|r| {
+            format!(
+                "Unable to upload blob '{}', rpc status code: {}, message: \"{}\"",
+                r.digest.as_ref().map_or("N/A", |d| &d.hash),
+                r.status.as_ref().map_or(0, |s| s.code),
+                r.status.as_ref().map_or("", |s| &s.message),
+            )
+        })
+        .collect();
+    tonic::Status::new(code, format!("Batch upload failed: {failures:?}")).into()
+}
+
 async fn upload_impl<Byt, Cas>(
     names: &BlobNames,
     request: UploadRequest,
@@ -2285,29 +2308,29 @@ where
                 .map(|x| x.digest.as_ref().unwrap().hash.clone())
                 .collect::<Vec<String>>();
 
-            let response = retry(|| async { cas_f(re_request.clone()).await }).await?;
-            let failures: Vec<String> = response
-                .responses
-                .iter()
-                .filter_map(|r| {
-                    r.status.as_ref().and_then(|s| {
-                        if s.code == (Code::Ok as i32) {
-                            None
-                        } else {
-                            Some(format!(
-                                "Unable to upload blob '{}', rpc status code: {}, message: \"{}\"",
-                                r.digest.as_ref().map_or("N/A", |d| &d.hash),
-                                s.code,
-                                s.message
-                            ))
-                        }
-                    })
-                })
-                .collect();
-
-            if !failures.is_empty() {
-                return Err(anyhow::anyhow!("Batch upload failed: {:?}", failures));
-            }
+            let unstored = Mutex::new(re_request);
+            retry(|| async {
+                let request = unstored.lock().unwrap().clone();
+                let (stored, failed): (Vec<_>, Vec<_>) = cas_f(request)
+                    .await?
+                    .responses
+                    .into_iter()
+                    .partition(|r| r.status.as_ref().is_none_or(|s| s.code == Code::Ok as i32));
+                if failed.is_empty() {
+                    return Ok(());
+                }
+                let stored: HashSet<_> = stored
+                    .iter()
+                    .filter_map(|r| Some(&r.digest.as_ref()?.hash))
+                    .collect();
+                unstored
+                    .lock()
+                    .unwrap()
+                    .requests
+                    .retain(|r| !stored.contains(&r.digest.as_ref().unwrap().hash));
+                Err(batch_upload_error(&failed))
+            })
+            .await?;
             Ok(blob_hashes)
         };
         upload_futures.push(Box::pin(fut));
@@ -2445,7 +2468,6 @@ mod tests {
 
     use futures::FutureExt;
     use re_grpc_proto::build::bazel::remote::execution::v2::batch_read_blobs_response;
-    use re_grpc_proto::build::bazel::remote::execution::v2::batch_update_blobs_response;
 
     use super::*;
 
@@ -3815,6 +3837,109 @@ mod tests {
 
         assert_eq!(d_resp.inlined_blobs.unwrap()[0].blob, expected);
         Ok(())
+    }
+
+    /// Uploads one small blob for each code of the first answer and gives the hashes of each request.
+    /// Answer `n` holds the codes for request `n`, and the last answer repeats.
+    async fn batch_upload(
+        answers: &[&[tonic::Code]],
+    ) -> (anyhow::Result<UploadResponse>, Vec<Vec<String>>) {
+        let blobs = (0..answers[0].len())
+            .map(|n| InlinedBlobWithDigest {
+                blob: b"aaa".to_vec(),
+                digest: TDigest {
+                    hash: format!("blob{n}"),
+                    size_in_bytes: 3,
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .collect();
+        let requests = Mutex::new(Vec::new());
+        let result = upload_impl(
+            &BlobNames::sha256(None),
+            UploadRequest {
+                inlined_blobs_with_digest: Some(blobs),
+                ..Default::default()
+            },
+            None,
+            10000,
+            None,
+            |req| {
+                let mut requests = requests.lock().unwrap();
+                let codes = answers[requests.len().min(answers.len() - 1)];
+                assert_eq!(req.requests.len(), codes.len());
+                let digests = req.requests.into_iter().map(|r| r.digest.unwrap());
+                let responses = digests
+                    .zip(codes)
+                    .map(|(digest, code)| batch_update_blobs_response::Response {
+                        digest: Some(digest),
+                        status: Some(Status {
+                            code: *code as i32,
+                            ..Default::default()
+                        }),
+                    })
+                    .collect::<Vec<_>>();
+                requests.push(
+                    responses
+                        .iter()
+                        .map(|r| r.digest.as_ref().unwrap().hash.clone())
+                        .collect(),
+                );
+                async move { Ok(BatchUpdateBlobsResponse { responses }) }
+            },
+            |_req| async { panic!("A Bytestream upload should not be triggered") },
+        )
+        .await;
+        (result, requests.into_inner().unwrap())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_batch_upload_sends_only_the_failed_blobs_again() {
+        use tonic::Code;
+
+        let (result, requests) = batch_upload(&[
+            &[Code::Ok, Code::Unavailable, Code::Aborted],
+            &[Code::Ok, Code::Unavailable],
+            &[Code::Ok],
+        ])
+        .await;
+        result.unwrap();
+        assert_eq!(
+            requests,
+            [
+                vec!["blob0", "blob1", "blob2"],
+                vec!["blob1", "blob2"],
+                vec!["blob2"]
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_batch_upload_ends_when_a_blob_keeps_failing() {
+        let (result, requests) = batch_upload(&[&[tonic::Code::Unavailable]]).await;
+        let error = result.unwrap_err();
+        let error = error.downcast_ref::<REClientError>().unwrap();
+        assert_eq!(error.code, TCode::UNAVAILABLE);
+        assert!(error.message.contains("Unable to upload blob 'blob0'"));
+        assert_eq!(requests.len(), 5);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_batch_upload_does_not_retry_when_a_blob_cannot_be_stored() {
+        use tonic::Code;
+
+        for codes in [
+            [Code::Unavailable, Code::InvalidArgument],
+            [Code::InvalidArgument, Code::Unavailable],
+        ] {
+            let (result, requests) = batch_upload(&[&codes]).await;
+            let error = result.unwrap_err();
+            let error = error.downcast_ref::<REClientError>().unwrap();
+            assert_eq!(error.code, TCode::INVALID_ARGUMENT);
+            assert!(error.message.contains("'blob0'") && error.message.contains("'blob1'"));
+            assert_eq!(requests.len(), 1);
+        }
     }
 
     #[tokio::test]
